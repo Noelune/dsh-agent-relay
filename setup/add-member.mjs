@@ -132,7 +132,7 @@ function brokerPids() {
 function brokerRestartAdvice(perform) {
   const pids = brokerPids()
   const killLine = pids.length ? `  taskkill /F /PID ${pids.join(' /PID ')}` : '  taskkill /F /IM node.exe   # verify the PID first — no running broker detected'
-  const runLine = `  schtasks /Run /TN ${BROKER_TASK}   # or: wscript //B "C:\\Users\\zhaowei\\.dsh\\relay-broker\\start-broker-hidden.vbs"`
+  const runLine = `  schtasks /Run /TN ${BROKER_TASK}   # or: wscript //B "C:\\Users\\<user>\\.dsh\\relay-broker\\start-broker-hidden.vbs"`
   if (!perform) {
     console.log(`${killLine}\n${runLine}`)
     return
