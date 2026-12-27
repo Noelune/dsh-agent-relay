@@ -8,14 +8,15 @@
  *
  *   node adapters/relay-agent.mjs \
  *     --agent codex --broker http://127.0.0.1:19121 --secret <hex> \
- *     --backend-cmd "node adapters/backends/codex-backend.mjs" \
+ *     --backend-argv '["node","adapters/backends/codex-backend.mjs"]' \
  *     --cwd D:/workspace/proj
  *
  * Environment:
  *   CODEX_CMD   codex executable (default "codex")
  *   CODEX_HOME  codex home dir (optional)
  *   CODEX_SANDBOX  sandbox dir (optional; the relay worker already isolates
- *                  write-mode requests into a git worktree)
+ *                  write-mode requests into a git worktree when possible, or
+ *                  uses a workspace write lease)
  */
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
@@ -81,10 +82,7 @@ export function run(prompt, { cwd = process.cwd(), resolved, env = process.env, 
   const cli = resolved ?? resolveCli(env.CODEX_CMD || (process.platform === 'win32' ? 'codex.cmd' : 'codex'))
   return new Promise((resolvePromise) => {
     const child = spawn(cli.file, [...cli.args, ...buildCodexArgs(cwd, env)], {
-      env, cwd: cwd || undefined, stdio: ['pipe', 'pipe', 'pipe'],
-      // `resolveCli` may fall back to a raw .cmd shim, which needs a shell on
-      // Windows — honour its `shell` flag instead of failing to spawn.
-      ...(cli.shell ? { shell: true } : {}),
+      env, cwd: cwd || undefined, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
     })
     let stdout = ''
     let stderr = ''
