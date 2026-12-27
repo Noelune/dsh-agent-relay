@@ -7,6 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RelayClientV2 } from '../lib/client-v2.js'
+import { createMessageHandlers } from '../lib/message-handlers.js'
 import { startBroker, TEST_SECRET } from './helpers/broker.mjs'
 
 function clients(endpoint) {
@@ -51,6 +52,60 @@ test('a request can be answered by id alone, and the answer inherits the thread'
   } finally {
     await fx.stop()
   }
+})
+
+async function replyFixture(context) {
+  const fx = await startBroker({ maxAttempts: 2 })
+  context.after(() => fx.stop())
+  const { alpha, beta } = clients(fx.endpoint)
+  const parentId = await alpha.sendRequest({ target: 'beta', body: 'x1', idempotencyKey: 'x2' })
+  const replyId = await beta.replyTo(parentId, 'x3')
+  const routes = new Map()
+  const agents = new Map()
+  const { handleMessage } = createMessageHandlers({
+    ctx: { agents }, diag: () => {}, getClient: () => alpha, getRoutes: () => routes, sessionManager: {},
+  })
+  async function deliver() {
+    const [reply] = await alpha.pull()
+    assert.equal(reply?.message_id, replyId)
+    await handleMessage(reply)
+    const [status] = await alpha.status([replyId])
+    assert.equal(status.message_id, replyId)
+    return status
+  }
+  return { alpha, parentId, routes, agents, deliver }
+}
+
+test('undelivered reply reaches a restored route exactly once', async (context) => {
+  const { alpha, parentId, routes, agents, deliver } = await replyFixture(context)
+  const received = []
+  agents.set('local', { async steer(message) { received.push(message.content[0].text) } })
+  const queued = await deliver()
+  assert.equal(queued.status, 'queued')
+  assert.equal(queued.last_error, 'reply route missing')
+  assert.equal(received.length, 0)
+  routes.set(parentId, { session_id: 'local' })
+  const done = await deliver()
+  assert.equal(done.status, 'completed')
+  assert.equal(done.attempts, 2)
+  assert.equal(done.last_error, '')
+  assert.equal((await alpha.pull()).length, 0)
+  assert.equal(received.length, 1)
+  assert.match(received[0], /x3$/)
+})
+
+test('undelivered reply remains traceable by ID after retries run out', async (context) => {
+  const { alpha, parentId, routes, agents, deliver } = await replyFixture(context)
+  routes.set(parentId, { session_id: 'local' })
+  const queued = await deliver()
+  assert.equal(queued.status, 'queued')
+  assert.equal(queued.last_error, 'reply session unavailable')
+  agents.set('local', { async steer(message) { throw new Error(message.content[0].text) } })
+  const failed = await deliver()
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.attempts, 2)
+  assert.equal(failed.last_error, 'reply steer failed')
+  assert.equal((await alpha.pull()).length, 0)
 })
 
 test('a stranger cannot answer, and a missing id is a clear error', async () => {
