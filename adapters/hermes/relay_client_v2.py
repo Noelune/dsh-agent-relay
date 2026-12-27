@@ -1,34 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""RelayClientV2 — v2/v3 wire protocol client (docs/PROTOCOL-V2.md).
+"""RelayClientV2 — v2/v3 client using the broker's /v1 routes.
 
-Self-contained Python standard library mirror of the self-use
-``relay/client.py``: canonical-JSON signing, snake_case endpoints. Use it from
-Hermes hooks, custom agents, scripts or cron jobs.
+Standard-library client for Hermes hooks, custom agents, scripts and cron jobs.
 
 Pass ``key_id`` to sign with the v3 keyring scheme (X-Agent-Relay-Key-Id
 header) or leave it empty for the v2 legacy scheme — a bilingual broker
-accepts both. Pull responses carry ``lease_token``/``lease_until``; pass the
+accepts both. Newer brokers include ``lease_token``/``lease_until``; pass the
 token to :meth:`ack` for the strict single-use guard and call
 :meth:`renew_lease` while a long-running turn is in flight.
 
     from relay_client_v2 import RelayClientV2
 
-    client = RelayClientV2(endpoint="http://127.0.0.1:19121", agent="hermes", secret="<hex>", key_id="legacy")
-    message_id = client.send_request(target="codex", body="...", session_ref="hermes",
-                                     idempotency_key="hermes:abc")
+    client = RelayClientV2(endpoint="http://127.0.0.1:19121", agent="hermes", secret="x1", key_id="legacy")
+    message_id = client.send_request(target="codex", body="x1", session_ref="hermes",
+                                     idempotency_key="x2")
     for msg in client.pull(limit=5):
         ...
     client.ack(msg["message_id"], outcome="completed", lease_token=msg.get("lease_token", ""))
 
-The canonical body + signature are byte-for-byte identical to the self-use
-``relay/protocol.py`` (locked by test/protocol_v2_golden.py).
+The canonical body + signature are locked by ``test/protocol_v2_golden.py``.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -42,22 +40,27 @@ SIGNATURE_HEADERS = {
     "signature": "X-Agent-Relay-Signature",
 }
 DEFAULT_REQUEST_TTL_SECONDS = 7 * 86400  # retention must outlive an offline peer
+DEFAULT_ASK_TIMEOUT_SECONDS = 240
 MAX_WAIT_SECONDS = 120  # broker ceiling for a held long-poll
+
+
+def stable_root_id(agent: str, idempotency_key: str) -> str:
+    value = f"{agent}\0{idempotency_key}".encode("utf-8")
+    return hashlib.sha256(value).hexdigest()[:32]
 
 
 class RelayError(RuntimeError):
     """A protocol-level error returned by the broker.
 
-    `status` and `code` carry the HTTP status and the broker's machine-readable
-    code, so a caller can branch on 403/409/401 instead of string-matching a
-    human message — the JS client already exposes this, and a caller that swaps
-    between the two should not lose it.
+    Use ``status`` and ``category`` for error handling. ``code`` is the
+    broker's machine-readable error code when present, otherwise an empty string.
     """
 
-    def __init__(self, message: str, *, status: int | None = None, code: str = "") -> None:
+    def __init__(self, message: str, *, status: int | None = None, code: str = "", category: str = "http") -> None:
         super().__init__(message)
         self.status = status
         self.code = code
+        self.category = category
 
 
 def canonical_body(payload: dict[str, Any]) -> bytes:
@@ -112,7 +115,7 @@ class RelayClientV2:
                 parsed = None
             error = (parsed or {}).get("error") or {}
             message = error.get("message") or f"relay request failed ({exc.code})"
-            raise RelayError(str(message)[:500], status=exc.code, code=str(error.get("code") or "")) from exc
+            raise RelayError(str(message)[:500], status=exc.code, code=str(error.get("code") or ""), category="http") from exc
 
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/healthz", {})
@@ -123,31 +126,35 @@ class RelayClientV2:
         body: str,
         *,
         session_ref: str = "",
-        idempotency_key: str,
+        idempotency_key: str = "",
         ttl_seconds: int = DEFAULT_REQUEST_TTL_SECONDS,
         execution_mode: str = "read",
         context: str = "",
         topic: str = "",
         root_id: str = "",
     ) -> dict[str, Any]:
-        """Send a request and return the broker's answer, including presence.
+        """Return the broker receipt, including presence when available.
 
-        ``target_online`` is False when the peer has not claimed anything
-        recently — the caller learns that immediately instead of after the
-        message silently expired.
+        ``target_online`` reflects recent activity, not delivery. Older brokers
+        may omit it and ``will_wake``. Reuse ``idempotency_key`` only for retries
+        of the same request. It gives the request a stable root unless ``root_id``
+        is supplied. Omit it for a new send.
         """
+        explicit_key = str(idempotency_key or "").strip()
+        key = explicit_key or uuid.uuid4().hex
+        effective_root_id = str(root_id) if root_id else (stable_root_id(self.agent, key) if explicit_key else "")
         payload: dict[str, Any] = {
             "origin": self.agent,
             "target": str(target).strip().lower(),
             "kind": "request",
             "body": body,
             "session_ref": session_ref,
-            "idempotency_key": idempotency_key,
+            "idempotency_key": key,
             "ttl_seconds": ttl_seconds,
             "execution_mode": execution_mode,
         }
-        if root_id:
-            payload["root_id"] = str(root_id)
+        if effective_root_id:
+            payload["root_id"] = effective_root_id
         if context:
             payload["context"] = context
         if topic:
@@ -160,7 +167,7 @@ class RelayClientV2:
         body: str,
         *,
         session_ref: str = "",
-        idempotency_key: str,
+        idempotency_key: str = "",
         ttl_seconds: int = DEFAULT_REQUEST_TTL_SECONDS,
         execution_mode: str = "read",
         context: str = "",
@@ -200,9 +207,8 @@ class RelayClientV2:
     ) -> list[dict[str, Any]]:
         """Claim queued messages.
 
-        ``wait_seconds`` makes it a long-poll held open by the broker (no client
-        polling loop); ``match_root_id`` restricts the claim to one conversation
-        so waiting for a specific answer does not steal the rest of the inbox.
+        ``wait_seconds`` requests one long-poll (at most 120 seconds).
+        ``match_root_id`` limits the claim to a single conversation.
         """
         payload: dict[str, Any] = {"agent": self.agent}
         if limit is not None:
@@ -228,20 +234,27 @@ class RelayClientV2:
         idempotency_key: str = "",
         context: str = "",
         execution_mode: str = "read",
-        timeout_seconds: float = 240,
+        timeout_seconds: float = DEFAULT_ASK_TIMEOUT_SECONDS,
         wait_offline: bool = False,
     ) -> dict[str, Any]:
-        """Send a request and block until the peer answers or the deadline passes.
+        """Send once, then repeat root-scoped long-polls until a reply or deadline.
 
-        Returns ``{"ok", "message_id", "root_id", "target_online", "reply"|"reason",
-        "waited_seconds"}``. This is the primitive that makes a handoff feel like a
-        function call rather than a mailbox.
+        An offline peer without a wake-up returns early unless ``wait_offline``
+        is set. Reuse ``idempotency_key`` only for retries of this request.
+
+        Returns a mapping with message/root ids, ``target_online``, ``will_wake``
+        and ``waited_seconds``. A reply includes ``reply`` and
+        ``reply_message_id`` plus ``settled``/``settle_error``; an unanswered
+        request includes ``reason``/``hint``. ``ok`` means a reply arrived.
+        Failed acknowledgement keeps the reply and its id with ``settled=False``
+        and never triggers another send.
         """
-        root_id = uuid.uuid4().hex
+        explicit_key = str(idempotency_key or "").strip()
+        root_id = stable_root_id(self.agent, explicit_key) if explicit_key else uuid.uuid4().hex
         started = time.time()
         sent = self.send_request_detailed(
             target, body, session_ref=session_ref or self.agent,
-            idempotency_key=idempotency_key or f"ask:{root_id}",
+            idempotency_key=explicit_key or f"ask:{root_id}",
             execution_mode=execution_mode, context=context, root_id=root_id,
         )
         result = {
@@ -250,9 +263,7 @@ class RelayClientV2:
             "target_online": bool(sent.get("target_online", True)),
             "will_wake": bool(sent.get("will_wake", False)),
         }
-        # Nobody is listening *and* nobody can be woken: answer honestly now
-        # instead of burning the deadline. The request is retained for days
-        # either way, and a woken recipient answers into the same conversation.
+        # Returning early does not cancel the queued request.
         if not result["target_online"] and not result["will_wake"] and not wait_offline:
             return {
                 "ok": False, **result,
@@ -260,7 +271,12 @@ class RelayClientV2:
                 "waited_seconds": 0,
                 "hint": sent.get("hint") or f"请求已留存，等 {target} 上线后会自动投递",
             }
-        deadline = started + max(1.0, float(timeout_seconds))
+        try:
+            requested_timeout = float(timeout_seconds)
+        except (TypeError, ValueError, OverflowError):
+            requested_timeout = math.nan
+        effective_timeout = max(1.0, requested_timeout) if math.isfinite(requested_timeout) else DEFAULT_ASK_TIMEOUT_SECONDS
+        deadline = started + effective_timeout
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
@@ -274,20 +290,35 @@ class RelayClientV2:
             messages = self.pull(limit=4, lease_seconds=300, wait_seconds=held, match_root_id=result["root_id"])
             answer = next((m for m in messages if m.get("kind") == "reply"), messages[0] if messages else None)
             if answer:
+                settled = False
+                settle_error = None
                 try:
                     self.ack(answer["message_id"], "completed", lease_token=answer.get("lease_token") or "")
-                except RelayError:
-                    pass
+                    settled = True
+                except Exception as exc:
+                    status = getattr(exc, "status", None)
+                    settle_error = {
+                        "category": getattr(exc, "category", None) or ("http" if isinstance(status, int) else "transport"),
+                        "message": str(exc)[:240],
+                    }
+                    if isinstance(status, int):
+                        settle_error["status"] = status
                 return {
                     "ok": True, **result,
                     "reply": answer.get("body") or "",
                     "reply_message_id": answer.get("message_id"),
+                    "settled": settled,
+                    "settle_error": settle_error,
                     "waited_seconds": round(time.time() - started),
                 }
 
     def ack(self, message_id: str, outcome: str, error: str = "", lease_token: str = "") -> None:
-        """Acknowledge a leased message. With a ``lease_token`` (v3) the ack is
-        guarded on the active lease — a stale or replayed token is rejected."""
+        """Acknowledge a leased message through ``POST /v1/ack``.
+
+        ``lease_token`` is optional for v2 compatibility. When supplied, it
+        must belong to the active, unexpired lease; stale or replayed tokens
+        are rejected.
+        """
         payload: dict[str, Any] = {"agent": self.agent, "message_id": message_id, "outcome": outcome}
         if error:
             payload["error"] = error[:300]
@@ -296,7 +327,11 @@ class RelayClientV2:
         self._request("POST", "/v1/ack", payload)
 
     def renew_lease(self, message_id: str, lease_token: str, lease_seconds: int | None = None) -> float:
-        """Extend the delivery lease of a leased message (v3). Returns the new lease_until."""
+        """Extend an active lease through ``POST /v1/lease/renew``.
+
+        ``lease_token`` is required and the returned value is the new
+        ``lease_until`` Unix timestamp.
+        """
         payload: dict[str, Any] = {"agent": self.agent, "message_id": message_id, "lease_token": lease_token}
         if lease_seconds is not None:
             payload["lease_seconds"] = lease_seconds
