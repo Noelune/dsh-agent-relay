@@ -63,3 +63,30 @@ test('Python RelayClientV2 round-trips against the live Node broker', async () =
   const result = await runPython(python, ['test/test_relay_client_v2.py', `http://127.0.0.1:${port}`, SECRET])
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
 })
+
+test('Python RelayClientV2 normalizes an invalid ask timeout before polling', async () => {
+  const python = findPython()
+  assert.ok(python, 'Python 3.10+ is required for the cross-language client test')
+  const script = `
+import sys
+sys.path.insert(0, 'adapters/hermes')
+import relay_client_v2
+from relay_client_v2 import RelayClientV2
+
+client = RelayClientV2('http://127.0.0.1', 'alpha', 'x1')
+client.send_request_detailed = lambda *args, **kwargs: {
+    'message_id': 'm1', 'root_id': 'r1', 'target_online': True, 'will_wake': False,
+}
+clock = iter((1000.0, 1000.0, 1241.0))
+relay_client_v2.time.time = lambda: next(clock, 1241.0)
+waits = []
+client.pull = lambda **kwargs: (waits.append(kwargs['wait_seconds']) or [])
+result = client.ask('beta', 'x1', timeout_seconds='x1')
+assert result['ok'] is False and result['reason'] == 'timeout', result
+assert waits == [120.0], waits
+print('ok')
+`
+  const result = await runPython(python, ['-c', script])
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+  assert.equal(result.stdout.trim(), 'ok')
+})
