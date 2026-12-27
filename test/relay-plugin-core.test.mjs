@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -24,11 +24,15 @@ test('relayMessageSource is producer-owned (v4 refuses the retired plugin kind)'
   assert.notEqual(relayMessageSource(), source)
 })
 
-test('relaySessionId / isRelaySessionId', () => {
-  assert.equal(relaySessionId('abc123'), 'agent-relay-abc123')
-  assert.ok(isRelaySessionId('agent-relay-xyz'))
+test('relaySessionId / isRelaySessionId keep the prefix contract', () => {
+  const generated = relaySessionId('x1')
+  assert.equal(generated, RELAY_SESSION_PREFIX + 'x1')
+  assert.ok(isRelaySessionId(generated))
+  assert.ok(isRelaySessionId(RELAY_SESSION_PREFIX + 'x2'))
   assert.ok(!isRelaySessionId('user-session'))
+  assert.ok(!isRelaySessionId('agent-relayx1'))
   assert.ok(!isRelaySessionId(null))
+  assert.ok(!isRelaySessionId(42))
 })
 
 test('normalizeMessage defaults all fields', () => {
@@ -53,7 +57,7 @@ test('buildInboundPrompt frames read vs write and includes context', () => {
   assert.ok(write.includes('path: /x'))
 })
 
-test('extractReplyText returns the latest assistant text after the boundary', () => {
+test('extractReplyText preserves the legacy session.events fallback', () => {
   const session = {
     events: [
       { seq: 1, type: 'user/message', data: { message: { content: [{ type: 'text', text: 'user' }] } } },
@@ -94,21 +98,114 @@ test('extractReplyText survives a throwing or empty host accessor', () => {
   assert.equal(extractReplyText({}, 0), '')
 })
 
-test('createJsonStore persists, TTL-expires, and is atomic', () => {
+function storeFile(context) {
   const dir = mkdtempSync(join(tmpdir(), 'relay-store-'))
-  const file = join(dir, 'store.json')
-  try {
-    const s1 = createJsonStore(file, { keyField: 'receipts', ttlMs: 1000 })
-    s1.set('a', { id: 'a', completed_at: Date.now() })
-    s1.set('old', { id: 'old', _ts: Date.now() - 5000, completed_at: Date.now() - 5000 })
-    assert.equal(s1.size(), 1)
+  context.after(() => rmSync(dir, { recursive: true, force: true }))
+  return join(dir, 'store.json')
+}
 
-    const s2 = createJsonStore(file, { keyField: 'receipts', ttlMs: 1000 })
-    assert.equal(s2.get('a').id, 'a')
-    assert.equal(s2.get('old'), null, 'expired entry must not survive reload')
-    s2.delete('a')
-    assert.equal(s2.size(), 0)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+const day = 86_400_000
+
+test('createJsonStore loads legacy records without _ts', (context) => {
+  const file = storeFile(context)
+  const legacy = { receipts: [{ id: 'x1', response_text: 'x2' }] }
+  writeFileSync(file, JSON.stringify(legacy), 'utf8')
+
+  const store = createJsonStore(file, { keyField: 'receipts', ttlMs: day })
+  assert.deepEqual(store.get('x1'), legacy.receipts[0])
+  store.set('x2', { id: 'x2', response_text: 'x3' })
+
+  const reopened = createJsonStore(file, { keyField: 'receipts', ttlMs: day })
+  assert.equal(reopened.get('x1').response_text, 'x2')
+  assert.equal(reopened.get('x2').response_text, 'x3')
+})
+
+for (const [keyField, ttlMs] of [['receipts', day], ['routes', 7 * day]]) {
+  test(`createJsonStore forgets expired ${keyField} on get and reload`, (context) => {
+    const file = storeFile(context)
+    const options = { keyField, ttlMs }
+    context.mock.timers.enable({ apis: ['Date'], now: day })
+    const store = createJsonStore(file, options)
+    store.set('x1', { id: 'x1' })
+    context.mock.timers.tick(ttlMs - 1)
+    assert.equal(store.get('x1').id, 'x1')
+    context.mock.timers.tick(1)
+    assert.equal(store.get('x1'), null)
+    const reopened = createJsonStore(file, options)
+    context.mock.timers.setTime(day)
+    assert.equal(store.get('x1'), null, 'get must delete, not merely hide the expired value')
+    assert.equal(reopened.get('x1'), null, 'load must discard expired values')
+  })
+}
+
+for (const [operation, count] of [['entries', 2000], ['size', 2000], ['save', 10_000]]) {
+  test(`createJsonStore ${operation} removes ${count} expired records from memory`, (context) => {
+    const file = storeFile(context)
+    const options = { keyField: 'receipts', ttlMs: day, maxEntries: count }
+    context.mock.timers.enable({ apis: ['Date'], now: day })
+    const receipts = Array.from({ length: count }, (_, index) => ({ id: String(index), _ts: day }))
+    writeFileSync(file, JSON.stringify({ receipts }))
+    const store = createJsonStore(file, options)
+    assert.equal(store.size(), count)
+    context.mock.timers.tick(day + 1)
+    const result = store[operation]()
+    if (operation === 'entries') assert.equal(result.length, 0)
+    if (operation === 'size') assert.equal(result, 0)
+    context.mock.timers.setTime(day)
+    assert.equal(store.size(), 0, 'clock rollback must not restore a filtered view')
+    if (operation !== 'save') store.save()
+    assert.equal(createJsonStore(file, options).size(), 0)
+  })
+}
+
+test('createJsonStore bounds live records by age on load and write, after pruning expired items', (context) => {
+  const file = storeFile(context)
+  const options = { keyField: 'receipts', ttlMs: day, maxEntries: 2 }
+  context.mock.timers.enable({ apis: ['Date'], now: day + 10 })
+  writeFileSync(file, JSON.stringify({ receipts: [
+    { id: 'x2', _ts: day + 2 }, { id: 'x3', _ts: day + 3 }, { id: 'x1', _ts: day + 1 },
+  ] }))
+  const store = createJsonStore(file, options)
+  assert.equal(store.get('x1'), null)
+  assert.equal(store.size(), 2)
+  store.set('x2', { id: 'x2', response_text: 'x5' })
+  context.mock.timers.tick(1)
+  store.set('x4', { id: 'x4' })
+  store.set('x1', { id: 'x1', _ts: 1 })
+  assert.equal(store.get('x3'), null)
+  assert.equal(store.get('x1'), null)
+  const reopened = createJsonStore(file, { keyField: 'receipts' })
+  assert.equal(reopened.size(), 2)
+  assert.equal(reopened.get('x2').response_text, 'x5')
+  assert.equal(reopened.get('x4').id, 'x4')
+})
+
+test('createJsonStore enforces the default limit even when writes share a timestamp', (context) => {
+  const file = storeFile(context)
+  context.mock.timers.enable({ apis: ['Date'], now: day })
+  const routes = Array.from({ length: 2049 }, (_, index) => ({ id: String(index), _ts: day }))
+  writeFileSync(file, JSON.stringify({ routes }))
+  const store = createJsonStore(file, { keyField: 'routes', ttlMs: 7 * day })
+  assert.equal(store.size(), 2048)
+  assert.equal(store.get('0'), null)
+  store.set('1', { id: '1', session_id: 'x1' })
+  store.set('x2', { id: 'x2' })
+  assert.equal(store.size(), 2048)
+  assert.equal(store.get('1').session_id, 'x1')
+  assert.equal(store.get('2'), null)
+})
+
+test('createJsonStore keeps the last durable receipt if atomic replacement is interrupted', (context) => {
+  const file = storeFile(context)
+  const open = () => createJsonStore(file, { keyField: 'receipts' })
+  const store = open()
+  store.set('x1', { id: 'x1', response_text: 'x2' })
+  mkdirSync(file + '.tmp')
+  store.set('x1', { id: 'x1', response_text: 'x3' })
+  assert.equal(open().get('x1').response_text, 'x2')
+  rmSync(file + '.tmp', { recursive: true })
+  store.save()
+  assert.equal(open().get('x1').response_text, 'x3')
+  assert.equal(store.delete('x1'), true)
+  assert.equal(open().size(), 0)
 })
