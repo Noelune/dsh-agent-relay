@@ -112,13 +112,14 @@ over, then expiring the old one. Both schemes are accepted side by side
 `protocol_version: 3`), so existing v2 clients keep working while clients
 migrate.
 
-**v3 delivery credentials.** A v3 `pull` response additionally includes
-`lease_token` and `lease_until` per message. While the lease is active the
-token is required and single-use:
+**Delivery leases.** A v3 `pull` response additionally includes `lease_token` and
+`lease_until` per message. The current lease handle fences renewals and any ack
+that supplies one:
 
 - `POST /v1/ack` with `lease_token` — the broker guards the state transition
-  on `status='leased' AND lease_token matches AND lease_until >= now`
-  (`409 lease_mismatch` otherwise). Acks without a token follow the v2 rules.
+  on the active lease (`409 lease_mismatch` otherwise). Acks without a token
+  follow the compatibility rules; set `broker.requireLeaseToken: true` to make
+  the current handle mandatory.
 - `POST /v1/lease/renew` — `{ agent?, message_id, lease_token, lease_seconds? }`
   extends an active lease for long-running turns and returns
   `{ ok: true, lease_until }` (`409` when the lease is gone).
@@ -163,6 +164,18 @@ With `agent=test-agent`, `secret=s3cret`, `method=POST`, `path=/v1/messages`,
 
 ### `GET /healthz` — liveness + protocol metadata (no auth)
 
+`broker.healthzDetail` controls how much topology is exposed:
+
+- `local` (default): loopback callers receive the detailed response; other callers
+  receive only the base liveness fields.
+- `full`: every caller receives the detailed response.
+- `minimal`: every caller receives only the base liveness fields.
+
+The base response always includes `ok`, `protocol_version`, `broker`, `version`,
+and `storage`. The detailed response additionally includes signature schemes,
+long-poll metrics, configured agents, queue counts, claim presence, last-claim
+timestamps, and counters.
+
 ```json
 {
   "ok": true,
@@ -192,7 +205,10 @@ Body: a v2 envelope subset (§2). Rules:
 
 - `origin` must equal the authenticated agent → else `403`.
 - `kind` must be `request` or `reply` → else `400`.
-- `body` non-empty, ≤ 48 000 chars (Unicode code points), and `idempotency_key` non-empty → else `400`.
+- `body` must be non-empty and ≤ 48 000 chars (Unicode code points). A direct
+  `/v1/messages` request must also provide a non-empty `idempotency_key` → else
+  `400`; high-level clients treat the key as optional and generate a fresh key
+  when it is omitted.
 - `ttl_seconds` clamped to `[60, 2592000]` (30 days); default **604800 = 7 days**.
   Retention must outlive the recipient being offline — the old one-hour default
   made silent expiry the normal outcome (2026-09-19 audit: 15 of 27 stored
@@ -207,9 +223,11 @@ Body: a v2 envelope subset (§2). Rules:
   (`403` otherwise). `root_id`, `session_ref`, `execution_mode`, `topic` are
   inherited from the parent.
 - **Idempotency**: a repeated `(origin, idempotency_key)` returns the original
-  `message_id` with `created: false`.
+  `message_id` with `created: false`. Reuse an explicit key when retrying one
+  logical request; omitting the key in a high-level client creates a new key and
+  does not request deduplication.
 - **On-demand delivery**: when nothing is holding a pull for the target *and* it
-  has claimed nothing in the last 90 s, an `agents.<name>.wake_command` is
+  has claimed nothing in the last 90 s, an `agents.<name>.wake_argv` is
   started once (see §5.3). The presence gate is what keeps a woken worker from
   competing with a resident poller for the same message.
 
@@ -246,14 +264,21 @@ lease expires or it is acked.
 - `match_root_id` restricts the claim to one conversation, letting a caller wait
   for a specific answer without stealing the rest of its own inbox.
 
-### `POST /v1/ack` — acknowledge a leased message (auth)
+### `POST /v1/ack` — settle a leased message (auth)
 
-Body: `{ "agent"?, "message_id", "outcome": "completed"|"retry", "error"? }`.
+Body: `{ "agent"?, "message_id", "outcome": "completed"|"retry", "error"?, "lease_token"? }`.
 Only the recipient may ack (`403` otherwise), and only while the message is
 leased (`400` otherwise — a late or duplicated ack never resurrects a
 terminal message). `completed` finalizes the message;
 `retry` re-queues it (`attempts`+1; over `maxAttempts` → `failed`). `error` is
 recorded (≤300 chars).
+
+Ack is the settlement step, not a delivery receipt. A pulled message carries a
+lease handle; the default compatibility mode permits omitting it, while
+`broker.requireLeaseToken: true` requires the current handle for ack. Lease
+renewal always requires the current handle. A supplied stale handle returns `409 lease_mismatch`; a late or
+duplicated settlement remains rejected and cannot move a terminal message back
+to `queued`.
 
 ### `POST /v1/status` — batch status lookup (auth)
 
@@ -330,18 +355,22 @@ that never came online also swallowed its own error report), and the notice is
 retained for **at least 7 days** — an error report must not expire before the
 failure it describes is discoverable.
 
-### 5.3 On-demand wake (`wake_command`)
+### 5.3 On-demand wake (`wake_argv`)
 
 Poll-based delivery assumes the recipient is running something. On a personal
 machine that assumption fails constantly: at audit time 4 of 6 circle members had
 no poller alive, so anything sent to them was doomed.
 
-A member may therefore declare `agents.<name>.wake_command`. When a message is
-created for a member that holds **no** open pull **and** has claimed nothing in
-the last 90 s, the broker starts that command once:
+A member may therefore declare `agents.<name>.wake_argv` as an inline JSON array
+whose first item is the executable. When a message is created for a member that
+holds **no** open pull **and** has claimed nothing in the last 90 s, the broker
+starts that command once:
 
 - one in-flight wake per agent (a second message while it runs does not stack);
 - placeholders `{agent}`, `{message_id}`, `{root_id}` are expanded in the command;
+- `wake_argv` is preferred when both wake settings are present;
+- the legacy string `wake_command` remains loadable for migration, but shell
+  operators and shell expansion are rejected — migrate it to `wake_argv`;
 - `AGENT_RELAY_AGENT`, `AGENT_RELAY_SECRET` and `AGENT_RELAY_BROKER_URL` are put
   in the child's **environment**, never the command line — argv is visible in the
   process list on Windows;
@@ -356,7 +385,7 @@ Uniform body: `{ "error": { "code": "<machine_code>", "message": "<human>" } }`
 
 | HTTP | `code` | Meaning |
 |---|---|---|
-| 400 | `bad_request` | Malformed body, invalid kind, missing body/idempotency key, invalid execution_mode, invalid limit/lease/since — **and any request with no `X-Agent-Relay-*` headers at all**, which is what an obsolete v1 client now gets |
+| 400 | `bad_request` | Malformed body, invalid kind, missing body or raw idempotency key, invalid execution_mode, invalid limit/lease/since — **and any request with no `X-Agent-Relay-*` headers at all**, which is what an obsolete v1 client now gets |
 | 401 | `unauthenticated` / `unknown_agent` / `unknown_key` | Empty credential headers, timestamp skew, signature mismatch, unknown agent, or a key id that is unknown or past its `not_after` |
 | 403 | `forbidden` | `origin` mismatch, per-mode ACL denies the target, reply not authorized, agent mismatch, ack/requeue/cancel by a party that is not the recipient/originator |
 | 404 | `no_such_message` / `not_found` | Reply parent not found, requeue/cancel on a message in no eligible state, unknown route |
@@ -387,6 +416,9 @@ failed / expired →(admin requeue) queued
   (hand off and wait for the matching reply, claiming by `root_id`), `pull`
   (`limit`, `leaseSeconds`, `waitSeconds`, `matchRootId`), `ack`, `renewLease`,
   `status`, `recent`, `query`, `requeue`, `cancel`, `adminStatus`.
+- `ask` reports `settled: false` with `settle_error` when a reply arrived but its
+  final ack failed; it does not resend the request or turn that case into a
+  timeout.
 - **Python** — `adapters/hermes/relay_client_v2.py` (`RelayClientV2`, pure
   stdlib): the same surface, byte-compatible with the self-use `relay/client.py`.
 - **CLI** — `node adapters/cli/relay.mjs v2 <command>`: `health`, `ask`, `send`,

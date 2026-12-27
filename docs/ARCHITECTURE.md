@@ -14,7 +14,7 @@ flowchart LR
     A2[CLI / scripts<br/>adapters/cli] -->|HMAC HTTP| B
     A3[MCP host<br/>mcp/relay-mcp.mjs] -->|stdio + HMAC HTTP| B
     A4[Python agent<br/>adapters/hermes/relay_client_v2.py] -->|HMAC HTTP| B
-    B -->|wake_command, on demand| W[relay-agent worker<br/>claims, runs, acks, exits]
+    B -->|wake_argv, on demand| W[relay-agent worker<br/>claims, runs, acks, exits]
     B -->|SQLite queue| S[(relay-v2.db)]
 ```
 
@@ -40,12 +40,20 @@ flowchart LR
 a `hint` when neither is true. A recipient claims with `POST /v1/pull` — optionally
 held open with `wait_seconds`, optionally narrowed to one conversation with
 `match_root_id` — and receives a `lease_token` per message. It settles with
-`POST /v1/ack` (`completed`, or `retry`, which re-queues until `maxAttempts` makes
-it `failed`) and may extend a lease on long work with `POST /v1/lease/renew`.
+`POST /v1/ack` settles it as `completed` or `retry`; retry re-queues until
+`maxAttempts` makes it `failed`. A late or duplicated settlement never resurrects
+a terminal message. The default compatibility mode permits an omitted ack
+handle; `broker.requireLeaseToken: true` makes ack require the current handle.
+Lease renewal always uses the current handle. Long work may extend its lease with
+`POST /v1/lease/renew`.
 A request that fails or expires produces an "undelivered" reply to its origin,
 emitted by the broker's own 60 s sweep rather than waiting for someone to poll.
 The route and field-level contract is [PROTOCOL-V2.md](PROTOCOL-V2.md); this file
 owns only the shape of the system.
+
+`GET /healthz` is always a public liveness check. `healthzDetail: local` (the
+default) exposes topology only to loopback callers; `full` exposes it to every
+caller and `minimal` exposes only the base liveness fields.
 
 ## Design decisions
 
@@ -58,13 +66,16 @@ owns only the shape of the system.
    removed once the audit showed no client had ever called it — a registration
    nobody used is how the broker came to believe deaf members were listening.
 3. **One wake path, not two.** Delivery is always a claim. Long-poll answers a
-   held pull the moment a message lands; `wake_command` starts a worker when no
-   pull is held and no recent claim exists. Because a woken worker claims like
-   any other client, it cannot serve the same message twice.
-4. **At-least-once with a single delivery credential.** A claim issues a fresh
-   `lease_token`; acks and renewals must present it while the lease is live. The
-   sender keeps an idempotency key and the broker dedups on
-   `(origin, idempotency_key)`, so retries do not duplicate work.
+   held pull the moment a message lands; `wake_argv` starts a worker when no pull
+   is held and no recent claim exists. The legacy `wake_command` string remains
+   loadable only for migration, and `wake_argv` wins when both are configured.
+   Because a woken worker claims like any other client, it cannot serve the same
+   message twice.
+4. **At-least-once with lease fencing.** A claim gets a lease handle; strict
+   deployments require the current handle for ack, while renewal always uses it;
+   the default compatibility mode permits omitting it from ack. `idempotency_key` is opt-in at the
+   client boundary: explicit reuse deduplicates `(origin, idempotency_key)`, and
+   an omitted key is generated fresh for each send.
 5. **SQLite is the only copy of queue state.** Since 0.7.0 the in-memory mirror
    is gone: claims are atomic `UPDATE … RETURNING`, housekeeping is set-based, and
    the read paths query the same rows an operator would. `persist: false` selects

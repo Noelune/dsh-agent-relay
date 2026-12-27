@@ -33,9 +33,9 @@
 - **Loopback 优先的安全架构 (Loopback-First Architecture)**  
   Broker 默认仅绑定本地回环地址 `127.0.0.1:19121`，免去云端部署成本与外部网络攻击面风险。
 - **HMAC-SHA256 鉴权体系 (Cryptographic Verification)**  
-  所有接口调用均经由 HMAC-SHA256 签名校验，内置 300 秒时间戳重放防护与常量时间比较；投递层再以「每次认领一枚租约令牌」约束确认与续租。速率限制与鉴权失败锁定属于已删除的 v1 世代，现在没有这两道闸，所以边界由「只绑回环」承担。
+  所有接口调用均经由 HMAC-SHA256 签名校验，内置 300 秒时间戳重放防护与常量时间比较；投递层再以租约句柄约束确认与续租。速率限制与鉴权失败锁定属于已删除的 v1 世代，现在没有这两道闸，所以边界由「只绑回环」承担。
 - **高可靠投递与容错机制 (Reliable Delivery & Idempotency)**  
-  请求默认留存 7 天、SQLite 单一路径持久化、租约投递 + 令牌化确认、服务端长轮询唤醒（落库即达）、失败/过期由服务端定时扫描自动回发未送达通知，并以幂等键去重。
+  请求默认留存 7 天、SQLite 单一路径持久化、租约投递 + 确认、服务端长轮询唤醒（落库即达）、失败/过期由服务端定时扫描自动回发未送达通知，并在显式复用幂等键时去重。
 - **隐私保护设计 (Privacy-by-Design)**  
   消息体只为可靠投递保存在本机 TTL 队列中，Broker 与参考客户端**不会把消息体写入应用日志或遥测**；默认回环部署时数据不离开本机。
 - **dsh 一级工具无缝集成 (First-Class Cordis Plugin)**  
@@ -131,12 +131,13 @@ Claude Code 同理，写进 `~/.claude.json` 顶层 `mcpServers`。凭据优先�
 
 接入后一句"让 claude 审一下这个函数"就是一次 `relay_ask` 工具调用。
 
-### 让"没在跑的成员"也能被投递：`wake_command`
+### 让"没在跑的成员"也能被投递：`wake_argv`
 
-轮询模型要求接收方一直有进程活着，这在个人机器上经常不成立。给成员声明 `wake_command`
-后，消息落库时若它 90 秒内没取过件，broker 会**按需启动一次**工作进程（凭据走子进程
-环境变量，不进命令行）；它**真的会跑一次该成员的 CLI 并产生 API 费用**，所以开关单独成一条
-命令，默认只预演：
+轮询模型要求接收方一直有进程活着，这在个人机器上经常不成立。给成员声明首选的
+`wake_argv`（内联 JSON 字符串数组）后，消息落库时若它 90 秒内没取过件，broker 会**按需
+启动一次**工作进程；它**真的会跑一次该成员的 CLI 并产生 API 费用**，所以开关单独成一条
+命令，默认只预演。数组中的 `{agent}`、`{message_id}`、`{root_id}` 会按消息展开，且以
+`shell: false` 启动；旧的 `wake_command` 仅为迁移兼容，若两者同时存在则 `wake_argv` 优先。
 
 ```bash
 node setup/enable-wake.mjs --agent codex            # 预演：打印将写入的行
@@ -144,7 +145,8 @@ node setup/enable-wake.mjs --all-clients --apply    # 确认后写入（自动�
 ```
 
 唤醒是**兜底而非竞争**：成员只要 90 秒内取过件（比如它的常驻代理正在跑），broker 就不会
-另起工作进程，避免同一消息被处理两次。
+另起工作进程，避免同一消息被处理两次；发送响应里的 `will_wake: true` 表示 broker 确实
+启动了工作进程。
 
 ### 一条命令自检
 
@@ -196,6 +198,12 @@ node adapters/cli/relay.mjs doctor
 v1 世代（`X-Relay-*` 头、`/register`、`/messages` 游标轮询）已于 2026-09-19 移除——
 审计显示 v1 队列表自 2026-08-15 起再无任何消息，且没有任何现役客户端注册过。
 
+合并后的行为速记：`ack completed` 结束投递，`ack retry` 重新入队并受
+`maxAttempts` 限制；迟到或重复 ack 不会复活终态消息。pull 返回的租约句柄用于严格
+确认，默认兼容模式允许省略，设置 `broker.requireLeaseToken: true` 后 ack 必须匹配
+当前租约；renew 始终使用当前租约。`healthzDetail` 分为 `local`（默认）、`full`、`minimal` 三档；高层客户端的
+幂等键是可选输入，省略时自动生成一次性键，只有复用显式键才请求去重。
+
 鉴权头：`X-Agent-Relay-Agent`、`X-Agent-Relay-Timestamp`、`X-Agent-Relay-Signature`；
 v3 另带 `X-Agent-Relay-Key-Id`（现役飞书 bot 与 Hermes 适配器都走 v3 的 `legacy` 键）。
 
@@ -216,7 +224,7 @@ v3 另带 `X-Agent-Relay-Key-Id`（现役飞书 bot 与 Hermes 适配器都走 v
 | `adapters/cli/` | 零第三方依赖 Node.js CLI 客户端适配器 |
 | `adapters/hermes/` | 纯 Python 标准库客户端适配器 + Hermes 风格 Agent 集成示例 |
 | `adapters/openclaw/` | OpenClaw 框架集成适配说明文档 |
-| `adapters/relay-agent.mjs` | 短生命周期工作进程：认领→交给 `--backend-cmd`→ack→队列空即退出（`wake_command` 的默认目标） |
+| `adapters/relay-agent.mjs` | 短生命周期工作进程：认领→交给 `--backend-cmd`→ack→队列空即退出（`wake_argv` 的默认目标） |
 | `setup/` | `setup.js` (init/start/selfcheck)、`add-member.mjs`、`sync-secrets.mjs`、`doctor.mjs`（一条命令体检）、`enable-wake.mjs`（按需唤醒开关，默认预演）、`migrate-v2.mjs`、`capture-adapter.mjs`、Docker Compose 演示 |
 | `docs/` | PROTOCOL-V2（线协议规范，唯一权威）、ARCHITECTURE（系统结构与取舍）、DEPLOY（部署）、SECURITY（威胁模型）、AGENT-DEPLOY（给 Agent 的部署任务书） |
 
