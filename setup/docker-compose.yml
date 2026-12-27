@@ -1,32 +1,72 @@
-# Optional: run the broker plus two demo CLI agents in containers.
-#   docker compose -f setup/docker-compose.yml up --build
-# Then follow the logs to see alpha <-> beta message exchange.
+# Requires RELAY_SECRET in .env (or the shell environment). Start the broker,
+# then run either demo CLI on demand:
+#   docker compose -f setup/docker-compose.yml up -d --build --wait broker
+#   docker compose -f setup/docker-compose.yml run --rm alpha --help
 services:
   broker:
     build:
       context: ..
       dockerfile: broker/Dockerfile
+    # The broker listens on the private Compose network; the published host
+    # port is loopback-only and does not expose the broker to the LAN. /healthz
+    # is unauthenticated and includes presence, queue, and counter details, so
+    # remote exposure requires a trusted proxy that authenticates and filters it.
     ports:
-      - "19121:19121"
+      - "127.0.0.1:19121:19121"
     volumes:
-      - ../broker/data:/app/data
-    command: ["node", "src/index.js", "--config", "/app/config.yaml"]
+      - ../broker/data:/app/broker/data
+    environment:
+      RELAY_SECRET: ${RELAY_SECRET:?set RELAY_SECRET in .env}
+      RELAY_HOST: 0.0.0.0
+    command: ["--config", "/app/broker/config.yaml"]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - |
+          try {
+            const response = await fetch('http://127.0.0.1:19121/healthz', {
+              redirect: 'error', signal: AbortSignal.timeout(2000)
+            })
+            const health = await response.json()
+            if (response.status !== 200 || health.ok !== true ||
+                health.protocol_version !== 3 || health.storage !== 'sqlite') process.exit(1)
+          } catch {
+            process.exit(1)
+          }
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
-  # Demo agents (replace with your own workloads):
   alpha:
-    image: node:20-alpine
-    depends_on: [broker]
+    image: node:24-alpine
+    profiles: [cli]
+    depends_on:
+      broker:
+        condition: service_healthy
     working_dir: /app
     volumes:
       - ../:/app
     entrypoint: ["node", "adapters/cli/relay.mjs"]
-    command: ["watch", "--agent", "alpha", "--broker", "http://broker:19121", "--secret", "${RELAY_SECRET:?set RELAY_SECRET in .env}"]
+    environment:
+      DSH_RELAY_AGENT: alpha
+      DSH_RELAY_BROKER_URL: http://broker:19121
+      DSH_RELAY_SECRET: ${RELAY_SECRET:?set RELAY_SECRET in .env}
 
   beta:
-    image: node:20-alpine
-    depends_on: [broker]
+    image: node:24-alpine
+    profiles: [cli]
+    depends_on:
+      broker:
+        condition: service_healthy
     working_dir: /app
     volumes:
       - ../:/app
     entrypoint: ["node", "adapters/cli/relay.mjs"]
-    command: ["watch", "--agent", "beta", "--broker", "http://broker:19121", "--secret", "${RELAY_SECRET:?set RELAY_SECRET in .env}"]
+    environment:
+      DSH_RELAY_AGENT: beta
+      DSH_RELAY_BROKER_URL: http://broker:19121
+      DSH_RELAY_SECRET: ${RELAY_SECRET:?set RELAY_SECRET in .env}
