@@ -34,6 +34,7 @@ const storeV2 = createV2Store({
   persist: config.persist,
   leaseSeconds: config.leaseSeconds,
   maxAttempts: config.maxAttempts,
+  requireLeaseToken: config.requireLeaseToken,
 })
 const server = createBrokerServer({ config, storeV2 })
 
@@ -48,16 +49,20 @@ server.on('error', (err) => {
 })
 
 /**
- * Server-side housekeeping. Runs on its own timer so expiry bookkeeping and
- * "undelivered" notices do not depend on some agent happening to poll: with the
- * old wiring (notify only from the pull/ack routes) a recipient that never came
- * online produced no signal at all for its sender.
+ * Server-side housekeeping. This interval belongs to the standalone entrypoint
+ * only: createBrokerServer() is also embedded by tests/hosts and intentionally
+ * does not inherit a process-wide timer. Embedded callers must schedule cleanup
+ * and notifyFailedSenders themselves when they need periodic maintenance.
+ * Here it runs on its own timer so expiry bookkeeping and "undelivered" notices
+ * do not depend on some agent happening to poll: with the old wiring (notify
+ * only from the pull/ack routes) a recipient that never came online produced no
+ * signal at all for its sender.
  */
 const SWEEP_INTERVAL_MS = 60 * 1000
 const sweep = setInterval(() => {
   try {
     storeV2.cleanup(Date.now() / 1000)
-    server.notifyFailedSenders?.()
+    server.notifyFailedSenders?.({ force: true })
   } catch (err) {
     console.error(`[relay-broker] sweep failed: ${err.message}`)
   }
@@ -66,9 +71,13 @@ sweep.unref()
 
 // A held long-poll must be released before shutdown; otherwise `server.close()`
 // waits out every remaining `wait_seconds` and the process looks wedged.
+let shuttingDown = false
 function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
   clearInterval(sweep)
   server.releaseWaiters?.() // answer held long-polls instead of hanging the close
+  server.clearWakeGuards?.() // clear detached-worker fallback timers as well
   storeV2.close?.()
   server.closeAllConnections?.()
   server.close(() => process.exit(0))
