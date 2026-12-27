@@ -2,36 +2,40 @@
 /**
  * relay-mcp — the Model Context Protocol front door to the agent relay.
  *
- * Why this exists: every host previously needed its own adapter plus a resident
- * poller to receive anything, and 4 of the 6 circle members were deaf because
- * nobody kept those processes alive (2026-09-19 audit). An MCP server inverts
- * that: the host starts it with the session and reaps it at the end, so joining
- * the circle is three config lines per agent and zero daemons.
+ * The host runs this adapter for the session. It pulls on demand; no separate
+ * inbox poller is needed. Manual claims are local to this server instance.
  *
  * Transport: stdio JSON-RPC 2.0, newline-delimited (per the MCP stdio
  * transport). Zero dependencies beyond the repo's own client.
  *
- * Tools (six, all of them a single call away):
+ * Tools (seven, all of them a single call away):
  *   relay_ask     — hand off and wait for the answer (the synchronous shape)
  *   relay_send    — hand off without waiting
- *   relay_inbox   — claim what peers sent me
- *   relay_reply   — answer one of those, on the same conversation thread
- *   relay_status  — did my request land / get answered?
+ *   relay_inbox   — claim messages; acknowledge after writing unless mark_done=false
+ *   relay_reply   — answer a request, then confirm its staged parent if present
+ *   relay_status  — get a snapshot or check delivery and local acknowledgements by id
+ *   relay_ack     — confirm a message staged with mark_done=false
  *   relay_agents  — who is in the circle, who is awake right now
  *
- * Configuration (lowest → highest): ~/.dsh/agent-relay.json, environment, flags.
+ * --config replaces ~/.dsh/agent-relay.json and ~/.dsh-relay.json. Environment
+ * and flags override client JSON. Example: {"agent":"x1","ask_timeout":90}
+ * Ask wait time (seconds): timeout_seconds > --ask-timeout >
+ * AGENT_RELAY_ASK_TIMEOUT > ask_timeout > 240. Shared environment options include:
  *   AGENT_RELAY_AGENT / AGENT_RELAY_SECRET / AGENT_RELAY_BROKER_URL
+ *   AGENT_RELAY_CONFIG / AGENT_RELAY_ENV_FILE
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { RelayClientV2 } from '../lib/client-v2.js'
 import { resolveSecret } from '../lib/credentials.mjs'
-import { loadFileConfig, relaySettings } from '../lib/relay-config.mjs'
+import { loadRelayConfig, relaySettings } from '../lib/relay-config.mjs'
 import { normalizeMessage, buildInboundPrompt } from '../lib/relay-plugin-core.js'
+import { buildRelayStatusSnapshot, sanitizeRelayError } from '../lib/status-panel.js'
 
 const PROTOCOL_LATEST = '2025-06-18'
 const SERVER_INFO = { name: 'agent-relay', version: readVersion() }
+const DEFAULT_ASK_SECONDS = 240
 
 function readVersion() {
   try {
@@ -58,23 +62,58 @@ function parseArgs(argv) {
 }
 
 const str = (v) => (typeof v === 'string' ? v : undefined)
+const normalizeAskSeconds = (value) => {
+  const seconds = Number(value)
+  return Number.isFinite(seconds) ? Math.max(1, seconds) : DEFAULT_ASK_SECONDS
+}
 
 /** Identity + credentials come from the shared resolver; only MCP adds a default. */
-export function resolveSettings(flags = {}, env = process.env, file = loadFileConfig()) {
+export function resolveSettings(flags = {}, env = process.env, file) {
+  const sourceFile = file ?? loadRelayConfig({ flags, env }).file
   return {
-    ...relaySettings({ flags, env, file }),
-    defaultAskSeconds: Number(str(flags['ask-timeout']) ?? env.AGENT_RELAY_ASK_TIMEOUT ?? file.ask_timeout ?? 240),
+    ...relaySettings({ flags, env, file: sourceFile }),
+    defaultAskSeconds: normalizeAskSeconds(str(flags['ask-timeout']) ?? env.AGENT_RELAY_ASK_TIMEOUT ?? sourceFile.ask_timeout ?? DEFAULT_ASK_SECONDS),
   }
 }
 
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }] })
 const toolError = (message) => ({ isError: true, content: [{ type: 'text', text: message }] })
 
-/** The tool surface the model sees. Keep this small — it is the whole product. */
+function settlementNotice(result) {
+  if (result?.settled !== false) return ''
+  const category = result.settle_error?.category || 'unknown'
+  const status = Number.isInteger(result.settle_error?.status) ? `/${result.settle_error.status}` : ''
+  return `已收到，确认未成功（${category}${status}）`
+}
+
+function unifiedStatus(snapshot) {
+  const online = {}
+  const queue = {}
+  for (const peer of snapshot.peers) {
+    online[peer.agent] = peer.online
+    queue[peer.agent] = {
+      queued: peer.queued,
+      leased: peer.leased,
+      failed: peer.failed,
+      expired: peer.expired,
+    }
+  }
+  return {
+    ok: snapshot.ok,
+    agent: snapshot.agent,
+    online,
+    queue,
+    recent: snapshot.recentMessages,
+    lastError: snapshot.lastError,
+    refreshedAt: snapshot.refreshedAt,
+  }
+}
+
+/** Tool names, descriptions and argument schemas advertised by tools/list. */
 export const TOOLS = [
   {
     name: 'relay_ask',
-    description: '把任务交给协作圈里的另一个 Agent 并等待它的回答（推荐用于"让 X 看一下"）。对方不在线时立刻返回 peer_offline，而不是干等超时；请求本身会留存数天，等对方上线后自动投递。',
+    description: '委派任务并等待回答。对方离线且未触发唤醒时默认立即返回 peer_offline；传 wait_offline=true 可继续等待。收到回答但确认失败时仍返回回答，无需重新委派。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -82,7 +121,9 @@ export const TOOLS = [
         request: { type: 'string', description: '自包含的请求：对方看不到你当前的对话，请写足背景与你要的产出格式' },
         context: { type: 'string', description: '可选：项目路径、约束、相关记忆摘录' },
         mode: { type: 'string', enum: ['read', 'continue', 'write'], description: 'read=只读审查（默认）；write=允许对方在隔离工作区改动' },
-        timeout_seconds: { type: 'integer', description: '最多等待多久（默认 240 秒），超时后仍可用 relay_status 追结果' },
+        timeout_seconds: { type: 'integer', description: '本次等待秒数，覆盖服务端配置（未配置时为 240 秒）；超时后可用 relay_status 查投递状态' },
+        wait_offline: { type: 'boolean', description: '对方暂时不在线时继续等待（默认 false）' },
+        idempotency_key: { type: 'string', description: '可选：同一逻辑任务重试时复用；不传则每次独立发送' },
       },
       required: ['target', 'request'],
     },
@@ -97,25 +138,26 @@ export const TOOLS = [
         request: { type: 'string' },
         context: { type: 'string' },
         mode: { type: 'string', enum: ['read', 'continue', 'write'] },
+        idempotency_key: { type: 'string', description: '可选：同一逻辑任务重试时复用；不传则每次独立发送' },
       },
       required: ['target', 'request'],
     },
   },
   {
     name: 'relay_inbox',
-    description: '取别人发给我的协作请求。默认读完即确认；传 mark_done=false 只查看不确认。',
+    description: '领取收件箱消息。完整写出结果后默认自动确认；传 mark_done=false 则在本次会话暂存租约，交由 relay_ack 或 relay_reply 确认。',
     inputSchema: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: '最多取几条（1-8，默认 4）' },
-        wait_seconds: { type: 'integer', description: '没有消息时最多挂多久（默认 0＝立即返回）' },
-        mark_done: { type: 'boolean', description: '取到即 ack completed（默认 true）' },
+        wait_seconds: { type: 'integer', description: '无消息时的长轮询秒数（默认 0，立即返回；上限 120）' },
+        mark_done: { type: 'boolean', description: '成功写出后自动确认（默认 true）；false 则暂存，租约过期后需重新领取' },
       },
     },
   },
   {
     name: 'relay_reply',
-    description: '把答案回到某条收到的请求上（同一条会话线）。传 relay_inbox 给出的 message_id 作为 parent_id。',
+    description: '用 relay_inbox 返回的 message_id 作为 parent_id 回复请求。发送成功后尝试确认本会话暂存的父消息；确认失败可用 relay_ack 重试。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -126,12 +168,23 @@ export const TOOLS = [
     },
   },
   {
-    name: 'relay_status',
-    description: '查我发起的请求到哪一步了（queued/leased/completed/failed/expired），或直接看最近的往来。',
+    name: 'relay_ack',
+    description: '确认 relay_inbox 传 mark_done=false 暂存的消息；每条消息只结算一次，租约过期后需重新领取。',
     inputSchema: {
       type: 'object',
       properties: {
-        message_ids: { type: 'array', items: { type: 'string' }, description: 'relay_send/relay_ask 返回的 id 列表；省略则返回最近往来' },
+        message_id: { type: 'string', description: 'relay_inbox 返回的 message_id' },
+      },
+      required: ['message_id'],
+    },
+  },
+  {
+    name: 'relay_status',
+    description: '省略 message_ids 或传空列表时返回实时状态快照；指定消息时查询投递状态及本会话的确认结果。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message_ids: { type: 'array', items: { type: 'string' }, description: '要查询的消息 ID，最多取前 50 个非空值；可用 relay_inbox 的 ID 查看自动确认失败原因' },
       },
     },
   },
@@ -142,10 +195,151 @@ export const TOOLS = [
   },
 ]
 
-/** @param {RelayClientV2} client @param {object} settings */
-export function makeToolHandler(client, settings) {
+/**
+ * Direct callers receive manual claims on return. The stdio adapter defers
+ * staging until its write succeeds. Automatic confirmations always wait for
+ * `settleDelivery(result)`; never call it after a failed write.
+ * @param {RelayClientV2} client
+ * @param {object} settings
+ * @param {object} [options]
+ * @param {boolean} [options.deferStagingUntilWrite=false]
+ */
+export function makeToolHandler(client, settings, { deferStagingUntilWrite = false } = {}) {
   const sessionRef = settings.agent
-  return async function callTool(name, args = {}) {
+  const pendingDeliveries = new WeakMap()
+  const pendingLeases = new Map()
+  const ackResults = new Map()
+  let statusInFlight = null
+
+  async function statusSnapshot(limit = 15) {
+    if (statusInFlight) return statusInFlight
+    const work = (async () => {
+      const now = new Date()
+      const [healthResult, recentResult] = await Promise.allSettled([
+        client.health(),
+        client.recent(limit),
+      ])
+      const health = healthResult.status === 'fulfilled' && healthResult.value && typeof healthResult.value === 'object'
+        ? healthResult.value
+        : {}
+      const messages = recentResult.status === 'fulfilled' && Array.isArray(recentResult.value)
+        ? recentResult.value
+        : []
+      const errors = [healthResult, recentResult]
+        .filter((result) => result.status === 'rejected')
+        .map((result) => sanitizeRelayError(result.reason?.message || result.reason))
+        .filter(Boolean)
+      const agents = Array.isArray(health.agents) ? health.agents : Object.keys(health.presence ?? {})
+      const peers = agents.map((agent) => ({
+        agent,
+        ...(health.presence?.[agent] ?? {}),
+        ...(health.queues?.[agent] ?? {}),
+      }))
+      const mapped = buildRelayStatusSnapshot({
+        cfg: { endpoint: settings.endpoint || 'relay', agent: settings.agent },
+        peers,
+        messages,
+        protocolVersion: health.protocol_version ?? null,
+        lastError: errors[0],
+        connected: health.ok === true,
+        now,
+      })
+      return {
+        ...unifiedStatus(mapped),
+        broker: {
+          name: typeof health.broker === 'string' ? health.broker : null,
+          version: typeof health.version === 'string' ? health.version : null,
+          protocolVersion: health.protocol_version ?? null,
+        },
+      }
+    })()
+    statusInFlight = work
+    try {
+      return await work
+    } finally {
+      if (statusInFlight === work) statusInFlight = null
+    }
+  }
+
+  function clearPendingLease(messageId) {
+    const entry = pendingLeases.get(messageId)
+    if (entry?.timer) clearTimeout(entry.timer)
+    pendingLeases.delete(messageId)
+  }
+
+  function prunePendingLeases() {
+    const now = Date.now()
+    for (const [messageId, entry] of pendingLeases) {
+      if (entry.leaseUntil != null && entry.leaseUntil * 1000 <= now) clearPendingLease(messageId)
+    }
+  }
+
+  function stagePendingLease(message) {
+    clearPendingLease(message.message_id)
+    const entry = {
+      leaseToken: message.lease_token,
+      leaseUntil: Number.isFinite(message.lease_until) && message.lease_until > 0 ? message.lease_until : null,
+      state: 'pending',
+    }
+    pendingLeases.set(message.message_id, entry)
+    if (entry.leaseUntil != null) {
+      entry.timer = setTimeout(() => {
+        const current = pendingLeases.get(message.message_id)
+        if (current === entry) pendingLeases.delete(message.message_id)
+      }, Math.max(0, entry.leaseUntil * 1000 - Date.now()))
+      entry.timer.unref?.()
+    }
+  }
+
+  function describeAckError(error) {
+    const status = Number.isInteger(error?.status) ? error.status : null
+    return {
+      category: error?.category || (status === null ? 'transport' : 'http'),
+      ...(status === null ? {} : { status }),
+      message: sanitizeRelayError(error?.message || error) || 'ack failed',
+    }
+  }
+
+  async function settleDelivery(result) {
+    const delivery = pendingDeliveries.get(result)
+    if (!delivery) return
+    pendingDeliveries.delete(result)
+    for (const message of delivery.staged) stagePendingLease(message)
+    for (const plan of delivery.plans) {
+      try {
+        await client.ack(plan.messageId, 'completed', undefined, plan.leaseToken)
+        ackResults.set(plan.messageId, { settled: true, status: 'completed' })
+      } catch (error) {
+        ackResults.set(plan.messageId, { settled: false, status: 'ack_failed', error: describeAckError(error) })
+      }
+    }
+  }
+
+  async function settlePendingLease(messageId) {
+    prunePendingLeases()
+    const previous = ackResults.get(messageId)
+    const entry = pendingLeases.get(messageId)
+    if (!entry) {
+      return previous?.status === 'completed'
+        ? { ok: true, already: true }
+        : { ok: false, missing: true }
+    }
+    if (entry.state === 'settling') return { ok: false, inProgress: true }
+    entry.state = 'settling'
+    try {
+      await client.ack(messageId, 'completed', undefined, entry.leaseToken)
+      clearPendingLease(messageId)
+      ackResults.set(messageId, { settled: true, status: 'completed' })
+      return { ok: true, already: false }
+    } catch (error) {
+      entry.state = 'pending'
+      const detail = describeAckError(error)
+      ackResults.set(messageId, { settled: false, status: 'ack_failed', error: detail })
+      return { ok: false, error: detail }
+    }
+  }
+
+  const callTool = async function callTool(name, args = {}) {
     const target = String(args.target ?? '').trim().toLowerCase()
     switch (name) {
       case 'relay_ask': {
@@ -156,29 +350,35 @@ export function makeToolHandler(client, settings) {
           context: args.context ? String(args.context) : undefined,
           sessionRef,
           executionMode: args.mode ? String(args.mode) : 'read',
+          idempotencyKey: args.idempotency_key ? String(args.idempotency_key) : undefined,
           timeoutSeconds: Number(args.timeout_seconds ?? settings.defaultAskSeconds),
           waitOffline: Boolean(args.wait_offline),
         })
         if (!result.ok && result.reason === 'peer_offline') {
           return text([
             `对方当前不在线：${target}（${result.hint ?? '请求已留存'}）`,
-            `message_id=${result.message_id}，稍后可用 relay_status 查结果，或让对方上线后自动投递。`,
+            `message_id=${result.message_id}${result.root_id ? ` root_id=${result.root_id}` : ''}，稍后可用 relay_status 查结果，或让对方上线后自动投递。`,
           ].join('\n'))
         }
         if (!result.ok) {
-          return text(`等待超时（${result.waited_seconds}s），请求仍在留存中：message_id=${result.message_id}，可用 relay_status 继续追。`)
+          return text(`等待超时（${result.waited_seconds}s），请求仍在留存中：message_id=${result.message_id}${result.root_id ? ` root_id=${result.root_id}` : ''}，可用 relay_status 继续追。`)
         }
-        return text(`【${target} 的回答 · ${result.waited_seconds}s】\n${result.reply}`)
+        const identity = result.message_id
+          ? `message_id=${result.message_id}${result.root_id ? ` root_id=${result.root_id}` : ''}`
+          : ''
+        const answer = [`【${target} 的回答 · ${result.waited_seconds}s】`, identity, result.reply].filter(Boolean).join('\n')
+        const notice = settlementNotice(result)
+        return text(notice ? `${answer}\n${notice}` : answer)
       }
       case 'relay_send': {
         if (!target || !args.request) return toolError('relay_send 需要 target 与 request')
         const sent = await client.sendRequestDetailed({
           target, body: String(args.request), context: args.context ? String(args.context) : undefined,
-          sessionRef, idempotencyKey: `mcp:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          sessionRef, idempotencyKey: args.idempotency_key ? String(args.idempotency_key) : undefined,
           executionMode: args.mode ? String(args.mode) : 'read',
         })
         return text([
-          `已投递给 ${target}：message_id=${sent.message_id}`,
+          `已投递给 ${target}：message_id=${sent.message_id}${sent.root_id ? ` root_id=${sent.root_id}` : ''}`,
           sent.target_online === false ? `注意：对方此刻不在线，消息将留存等待自动投递（${sent.hint ?? ''}）` : '对方在线，稍后可用 relay_status 查结果',
         ].join('\n'))
       }
@@ -188,14 +388,18 @@ export function makeToolHandler(client, settings) {
         if (!messages.length) return text('收件箱为空。')
         const markDone = args.mark_done !== false
         const rendered = []
+        const plans = []
+        const staged = []
         for (const raw of messages) {
           const msg = normalizeMessage(raw)
-          // Ack only after the caller actually received it; a crash before that
-          // re-queues on lease expiry rather than swallowing the request.
-          if (markDone) await client.ack(msg.message_id, 'completed', undefined, msg.lease_token).catch(() => {})
           rendered.push(`--- ${msg.origin} → 我 · ${msg.kind} · id=${msg.message_id} · ${msg.execution_mode} ---\n${buildInboundPrompt(msg)}\n（回答请用 relay_reply，parent_id=${msg.message_id}）`)
+          if (markDone) plans.push({ messageId: msg.message_id, leaseToken: msg.lease_token })
+          else staged.push(msg)
         }
-        return text(rendered.join('\n\n'))
+        const result = text(rendered.join('\n\n'))
+        pendingDeliveries.set(result, { plans, staged })
+        if (!markDone && !deferStagingUntilWrite) await settleDelivery(result)
+        return result
       }
       case 'relay_reply': {
         const parentId = String(args.parent_id ?? '').trim()
@@ -203,59 +407,94 @@ export function makeToolHandler(client, settings) {
         if (!parentId || !answer) return toolError('relay_reply 需要 parent_id 与 answer')
         try {
           const replyId = await client.replyTo(parentId, answer)
-          return text(`已回答 ${parentId.slice(0, 8)}…：reply_id=${replyId}（对方在线时会自动收到）`)
+          const settlement = await settlePendingLease(parentId)
+          const note = settlement.error
+            ? `；父消息确认失败（${settlement.error.category}${settlement.error.status ? `/${settlement.error.status}` : ''}），可重试 relay_ack`
+            : settlement.missing ? '' : '；父消息已确认'
+          return text(`已回答 ${parentId.slice(0, 8)}…：reply_id=${replyId}（对方在线时会自动收到）${note}`)
         } catch (err) {
           return toolError(`relay_reply 失败：${err?.message ?? err}`)
         }
       }
+      case 'relay_ack': {
+        const messageId = String(args.message_id ?? '').trim()
+        if (!messageId) return toolError('relay_ack 需要 message_id')
+        const settlement = await settlePendingLease(messageId)
+        if (settlement.ok) {
+          return text(settlement.already ? `消息 ${messageId} 已确认，未重复结算。` : `消息 ${messageId} 已确认。`)
+        }
+        if (settlement.error) return toolError(`relay_ack 失败：${settlement.error.message}`)
+        return toolError(`消息 ${messageId} 没有可确认的暂存租约。`)
+      }
       case 'relay_status': {
+        prunePendingLeases()
         const ids = Array.isArray(args.message_ids) ? args.message_ids.map(String).filter(Boolean).slice(0, 50) : []
         if (!ids.length) {
-          const recent = await client.recent(15)
-          if (!recent.length) return text('最近没有往来记录。')
-          return text(recent.map((m) => `${m.created_at ? new Date(m.created_at * 1000).toLocaleString() : '?'}  ${m.origin}→${m.target}  ${m.status}  id=${m.message_id}`).join('\n'))
+          return text(await statusSnapshot(15))
         }
         const rows = await client.status(ids)
-        return text(rows.map((m) => `id=${m.message_id}  ${m.origin}→${m.target}  ${m.status}  attempts=${m.attempts}${m.last_error ? `  error=${m.last_error}` : ''}`).join('\n'))
+        return text(rows.map((m) => {
+          const local = ackResults.get(String(m.message_id))
+          const pending = pendingLeases.has(String(m.message_id))
+          const ack = pending
+            ? '  ack=pending'
+            : local?.status === 'ack_failed'
+            ? `  ack=failed(${local.error.category}${local.error.status ? `/${local.error.status}` : ''}): ${local.error.message}`
+            : local?.status === 'completed' ? '  ack=completed' : ''
+          return `id=${m.message_id}  ${m.origin}→${m.target}  ${m.status}  attempts=${m.attempts}${m.last_error ? `  error=${m.last_error}` : ''}${ack}`
+        }).join('\n'))
       }
       case 'relay_agents': {
-        const health = await client.health()
-        const presence = health.presence ?? {}
-        const lines = (health.agents ?? []).filter((name) => name !== settings.agent).map((name) => {
-          const seen = presence[name]
-          const queue = health.queues?.[name]
-          const last = seen?.last_pull_at ? new Date(seen.last_pull_at * 1000).toLocaleString() : '从未'
-          return `${seen?.online ? '●' : '○'} ${name}  上次取件 ${last}  队列 ${queue ? `待投${queue.queued}/处理中${queue.leased}` : '未知'}`
+        const snapshot = await statusSnapshot(15)
+        const broker = snapshot.broker
+        return text({
+          ...snapshot,
+          summary: `我是 ${settings.agent}（broker ${broker.name ?? '?'} v${broker.version ?? '?'}，协议 v${broker.protocolVersion ?? '?'}）`,
         })
-        return text([`我是 ${settings.agent}（broker ${health.broker} v${health.version}，协议 v${health.protocol_version}）`, ...lines].join('\n'))
       }
       default:
         return toolError(`未知工具：${name}`)
     }
   }
+
+  callTool.settleDelivery = settleDelivery
+  return callTool
 }
 
 /* -- JSON-RPC over stdio -------------------------------------------------- */
 
-function reply(id, result) {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`)
+function writeLine(output, line) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    try {
+      output.write(line, (error) => error ? rejectPromise(error) : resolvePromise())
+    } catch (error) {
+      rejectPromise(error)
+    }
+  })
 }
 
-function replyError(id, code, message) {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`)
+async function reply(output, id, result) {
+  await writeLine(output, `${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`)
 }
 
-export async function serve({ input = process.stdin, settings } = {}) {
+async function replyError(output, id, code, message) {
+  await writeLine(output, `${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`)
+}
+
+export async function serve({ input = process.stdin, output = process.stdout, settings, client: suppliedClient } = {}) {
   const resolved = { ...(settings ?? resolveSettings(parseArgs(process.argv.slice(2)))) }
   if (!resolved.agent) throw new Error('relay-mcp: missing agent name (--agent / AGENT_RELAY_AGENT)')
-  if (!resolved.secret) resolved.secret = await resolveSecret(resolved)
-  if (!resolved.secret) throw new Error(`relay-mcp: no credential for ${resolved.agent} — set AGENT_RELAY_SECRET, or secret_ref + vault_module for a DPAPI-backed entry`)
-  const client = new RelayClientV2({
-    endpoint: resolved.endpoint, agent: resolved.agent, secret: resolved.secret, keyId: resolved.keyId,
-    // ask() holds a request for up to its deadline; the socket must outlast it.
-    timeoutMs: (resolved.defaultAskSeconds || 240) * 1000 + 30_000,
-  })
-  const callTool = makeToolHandler(client, resolved)
+  let client = suppliedClient
+  if (!client) {
+    if (!resolved.secret) resolved.secret = await resolveSecret(resolved)
+    if (!resolved.secret) throw new Error(`relay-mcp: no credential for ${resolved.agent} — set AGENT_RELAY_SECRET, or secret_ref + vault_module for a DPAPI-backed entry`)
+    client = new RelayClientV2({
+      endpoint: resolved.endpoint, agent: resolved.agent, secret: resolved.secret, keyId: resolved.keyId,
+      // ask() holds a request for up to its deadline; the socket must outlast it.
+      timeoutMs: normalizeAskSeconds(resolved.defaultAskSeconds) * 1000 + 30_000,
+    })
+  }
+  const callTool = makeToolHandler(client, resolved, { deferStagingUntilWrite: true })
   let buffer = ''
 
   input.setEncoding('utf8')
@@ -279,7 +518,7 @@ export async function serve({ input = process.stdin, settings } = {}) {
   async function handle(message) {
     const { id, method, params } = message
     if (method === 'initialize') {
-      return reply(id, {
+      return reply(output, id, {
         protocolVersion: PROTOCOL_LATEST,
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
@@ -287,17 +526,20 @@ export async function serve({ input = process.stdin, settings } = {}) {
       })
     }
     if (method === 'notifications/initialized' || method?.startsWith('notifications/')) return undefined
-    if (method === 'ping') return reply(id, {})
-    if (method === 'tools/list') return reply(id, { tools: TOOLS })
+    if (method === 'ping') return reply(output, id, {})
+    if (method === 'tools/list') return reply(output, id, { tools: TOOLS })
     if (method === 'tools/call') {
       const name = String(params?.name ?? '')
       try {
-        return reply(id, await callTool(name, params?.arguments ?? {}))
+        const result = await callTool(name, params?.arguments ?? {})
+        await reply(output, id, result)
+        await callTool.settleDelivery(result)
+        return undefined
       } catch (err) {
-        return reply(id, toolError(`调用 ${name} 失败：${err.message}`))
+        return reply(output, id, toolError(`调用 ${name} 失败：${err.message}`))
       }
     }
-    if (id !== undefined) return replyError(id, -32601, `method not found: ${method}`)
+    if (id !== undefined) return replyError(output, id, -32601, `method not found: ${method}`)
     return undefined
   }
 }

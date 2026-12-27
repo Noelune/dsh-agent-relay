@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { extractCodexReply, buildCodexArgs, run } from '../adapters/backends/codex-backend.mjs'
+import { resolveCli } from '../adapters/backends/resolve-cli.mjs'
 
 const REAL_STREAM = [
   '{"type":"thread.started","thread_id":"01a0b764-6858-7b53-9378-ec49a68b89cf"}',
@@ -72,7 +73,9 @@ test('run() against a stub CLI emits only the answer', async () => {
   let out = ''
   const code = await run('链路自检：只回复通了', {
     cwd: dir,
-    resolved: { file: wrapper, args: [], shell: true },
+    resolved: process.platform === 'win32'
+      ? { file: process.execPath, args: [fake] }
+      : { file: wrapper, args: [] },
     env: { ...process.env, CODEX_SANDBOX: '' },
     write: (s) => { out += s },
   })
@@ -80,6 +83,52 @@ test('run() against a stub CLI emits only the answer', async () => {
 
   assert.equal(code, 0)
   assert.equal(out.trim(), '通了', `got: ${out}`)
+})
+
+test('resolveCli parses and launches supported Windows wrappers without shell fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'resolve-cli-'))
+  try {
+    const nodeWrapper = join(dir, 'codex.cmd')
+    writeFileSync(nodeWrapper, '@echo off\r\n"%dp0%\\node.exe" "%dp0%\\node_modules\\codex\\bin\\codex.js" %*\r\n', 'utf8')
+    const nodeResolved = resolveCli('codex.cmd', { platform: 'win32', path: dir })
+    assert.deepEqual(nodeResolved, {
+      file: process.execPath,
+      args: [join(dir, 'node_modules', 'codex', 'bin', 'codex.js')],
+    })
+    assert.equal('shell' in nodeResolved, false)
+
+    const runnableWrapper = join(dir, 'runnable.cmd')
+    const runnableScript = join(dir, 'runnable.mjs')
+    writeFileSync(runnableScript, `process.stdout.write(${JSON.stringify(REAL_STREAM + '\n')})\n`, 'utf8')
+    writeFileSync(runnableWrapper, '@echo off\r\n"%dp0%\\node.exe" "%dp0%\\runnable.mjs" %*\r\n', 'utf8')
+    const runnableResolved = resolveCli('runnable.cmd', { platform: 'win32', path: dir })
+    let runnableOutput = ''
+    const runnableCode = await run('wrapper launch', {
+      cwd: dir,
+      resolved: runnableResolved,
+      env: { ...process.env, CODEX_SANDBOX: '' },
+      write: (text) => { runnableOutput += text },
+    })
+    assert.equal(runnableCode, 0)
+    assert.equal(runnableOutput.trim(), '通了')
+
+    const powerShellWrapper = join(dir, 'claude.cmd')
+    writeFileSync(powerShellWrapper, '@echo off\r\npwsh -NoLogo -ExecutionPolicy Bypass -File "%~dp0\\claude-wrapper.ps1" %*\r\n', 'utf8')
+    const powerShellResolved = resolveCli('claude.cmd', { platform: 'win32', path: dir })
+    assert.deepEqual(powerShellResolved, {
+      file: 'pwsh.exe',
+      args: ['-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'claude-wrapper.ps1')],
+    })
+
+    const unknownWrapper = join(dir, 'unknown.cmd')
+    writeFileSync(unknownWrapper, '@echo off\r\ncall another.cmd %*\r\n', 'utf8')
+    assert.throws(
+      () => resolveCli('unknown.cmd', { platform: 'win32', path: dir }),
+      /migrate to a direct executable or a supported Node\/PowerShell wrapper/,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('the backend module is importable without stealing stdin', () => {

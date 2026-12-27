@@ -15,36 +15,41 @@ const DIR = mkdtempSync(join(tmpdir(), 'relay-cred-'))
 test('readEnvFileSecret picks the member line and nothing else', () => {
   const file = join(DIR, 'bot.env')
   writeFileSync(file, [
-    'FEISHU_APP_SECRET="do-not-touch-me"',
-    "AGENT_RELAY_CODEX_SECRET='codex-secret-value'",
-    'AGENT_RELAY_CLAUDE_SECRET=claude-secret-value',
-    'AGENT_RELAY_MY_AGENT_SECRET=dashed-secret',
+    'FEISHU_APP_SECRET="x1"',
+    "AGENT_RELAY_CODEX_SECRET='x1'",
+    'AGENT_RELAY_CLAUDE_SECRET=x2',
+    'AGENT_RELAY_MY_AGENT_SECRET=x1',
     '# AGENT_RELAY_COMMENTED_SECRET=ignored',
     '',
   ].join('\n'), 'utf8')
 
-  assert.equal(readEnvFileSecret(file, 'codex'), 'codex-secret-value')
-  assert.equal(readEnvFileSecret(file, 'CLAUDE'), 'claude-secret-value')
-  assert.equal(readEnvFileSecret(file, 'my-agent'), 'dashed-secret', 'dashes map to underscores')
+  assert.equal(readEnvFileSecret(file, 'codex'), 'x1')
+  assert.equal(readEnvFileSecret(file, 'CLAUDE'), 'x2')
+  assert.equal(readEnvFileSecret(file, 'my-agent'), 'x1', 'dashes map to underscores')
   assert.equal(readEnvFileSecret(file, 'hermes'), '', 'absent member resolves to nothing')
   assert.equal(readEnvFileSecret(join(DIR, 'nope.env'), 'codex'), '', 'a missing file is not an error')
 })
 
-test('precedence: inline > env > env file; no plaintext value is ever returned by the describer', async () => {
+test('describeSecretSource export remains named, classified, and redacted', async () => {
+  assert.equal(typeof describeSecretSource, 'function')
   const file = join(DIR, 'precedence.env')
-  writeFileSync(file, 'AGENT_RELAY_DSH_SECRET=from-file\n', 'utf8')
+  writeFileSync(file, 'AGENT_RELAY_DSH_SECRET=x1\n', 'utf8')
 
-  assert.equal(await resolveSecret({ agent: 'dsh', secret: 'inline', secretEnvFile: file }), 'inline')
+  assert.equal(await resolveSecret({ agent: 'dsh', secret: 'x2', secretEnvFile: file }), 'x2')
   assert.equal(
-    await resolveSecret({ agent: 'dsh', secretEnv: 'MY_RELAY', secretEnvFile: file }, { env: { MY_RELAY: 'from-env' } }),
-    'from-env',
+    await resolveSecret({ agent: 'dsh', secretEnv: 'MY_RELAY', secretEnvFile: file }, { env: { MY_RELAY: 'x2' } }),
+    'x2',
   )
-  assert.equal(await resolveSecret({ agent: 'dsh', secretEnvFile: file }, { env: {} }), 'from-file')
+  assert.equal(await resolveSecret({ agent: 'dsh', secretEnvFile: file }, { env: {} }), 'x1')
   assert.equal(await resolveSecret({ agent: 'dsh' }, { env: {} }), '')
 
   assert.equal(describeSecretSource({ agent: 'dsh', secretEnvFile: file }, { env: {} }), `dotenv ${file}`)
-  assert.equal(describeSecretSource({ agent: 'dsh', secret: 'inline' }, { env: {} }), 'inline secret (prefer secret_env_file or secret_ref)')
-  assert.doesNotMatch(describeSecretSource({ agent: 'dsh', secret: 'super-secret-value' }, { env: {} }), /super-secret-value/)
+  assert.equal(describeSecretSource({ agent: 'dsh', secretEnv: 'MY_RELAY' }, { MY_RELAY: 'x2' }), 'env MY_RELAY')
+  assert.equal(describeSecretSource({ agent: 'dsh', secret: 'x1' }, { env: {} }), 'inline secret (prefer secret_env_file or secret_ref)')
+  assert.equal(describeSecretSource({ agent: 'dsh', secretRef: 'x1', vaultModule: 'x2' }, { env: {} }), 'vault entry x1')
+  assert.equal(describeSecretSource({ agent: 'dsh' }, { env: {} }), 'unresolved')
+  assert.doesNotMatch(describeSecretSource({ agent: 'dsh', secret: 'x1' }, { env: {} }), /x1/)
+  assert.doesNotMatch(describeSecretSource({ agent: 'dsh', secretEnv: 'MY_RELAY' }, { MY_RELAY: 'x2' }), /x2/)
 })
 
 test('an unresolvable vault reference yields no secret instead of throwing', async () => {

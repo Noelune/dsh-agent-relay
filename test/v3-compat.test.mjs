@@ -234,3 +234,136 @@ test('pre-v3 sqlite databases migrate in place', () => {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* tolerated: Windows sqlite handle linger */ }
   }
 })
+
+test('legacy database fixture with ready index remains usable by a tokenless client', () => {
+  const { DatabaseSync } = require('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'relay-v2legacy-fixture-'))
+  let store
+  try {
+    const old = new DatabaseSync(join(dir, 'relay-v2.db'))
+    old.exec(`
+      CREATE TABLE relay_v2_messages (
+        message_id TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        parent_id TEXT,
+        origin TEXT NOT NULL,
+        target TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        session_ref TEXT,
+        execution_mode TEXT NOT NULL DEFAULT 'read',
+        context TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        lease_until REAL,
+        last_error TEXT,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        completed_at REAL,
+        notified_at REAL
+      );
+      CREATE UNIQUE INDEX idx_v2_idempotency ON relay_v2_messages(origin, idempotency_key);
+      CREATE INDEX idx_v2_ready ON relay_v2_messages(target, status, created_at);
+    `)
+    const now = Date.now() / 1000
+    old.prepare(`
+      INSERT INTO relay_v2_messages(
+        message_id, root_id, parent_id, origin, target, kind, body, session_ref,
+        execution_mode, context, topic, idempotency_key, status, attempts,
+        lease_until, last_error, created_at, expires_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      'legacy-ready-row', 'legacy-ready-root', null, 'alpha', 'beta', 'request',
+      'legacy payload', '', 'read', '', '', 'legacy-ready-key', 'queued', 0,
+      null, null, now, now + 3600,
+    )
+    old.close()
+
+    store = createV2Store({ dataDir: dir, persist: true, leaseSeconds: 600, maxAttempts: 3 })
+    const migrated = store.get('legacy-ready-row')
+    assert.equal(migrated.allow_shared_write, false)
+    assert.equal(migrated.lease_token, null)
+
+    const [leased] = store.pull('beta', now, { limit: 1 })
+    assert.equal(leased.message_id, 'legacy-ready-row')
+    assert.ok(leased.lease_token, 'the migrated row receives a current lease token')
+    store.ack('legacy-ready-row', 'beta', 'completed', null, now, '')
+    assert.equal(store.get('legacy-ready-row').status, 'completed', 'old clients may ack without a token')
+    store.close()
+    store = null
+
+    const migratedDb = new DatabaseSync(join(dir, 'relay-v2.db'))
+    try {
+      const columns = new Set(migratedDb.prepare('PRAGMA table_info(relay_v2_messages)').all().map((row) => row.name))
+      const indexes = new Set(migratedDb.prepare('PRAGMA index_list(relay_v2_messages)').all().map((row) => row.name))
+      assert.ok(columns.has('allow_shared_write'))
+      assert.ok(columns.has('lease_token'))
+      assert.equal(indexes.has('idx_v2_ready'), false)
+      assert.equal(migratedDb.prepare('SELECT status FROM relay_v2_messages WHERE message_id=?').get('legacy-ready-row').status, 'completed')
+    } finally {
+      migratedDb.close()
+    }
+  } finally {
+    try { store?.close() } catch { /* tolerated: Windows sqlite handle linger */ }
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* tolerated: Windows sqlite handle linger */ }
+  }
+})
+
+test('pre-v3 active lease remains ackable by a tokenless client after migration', () => {
+  const { DatabaseSync } = require('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'relay-v2legacy-lease-'))
+  let store
+  try {
+    const old = new DatabaseSync(join(dir, 'relay-v2.db'))
+    old.exec(`
+      CREATE TABLE relay_v2_messages (
+        message_id TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        parent_id TEXT,
+        origin TEXT NOT NULL,
+        target TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        session_ref TEXT,
+        execution_mode TEXT NOT NULL DEFAULT 'read',
+        context TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        lease_until REAL,
+        last_error TEXT,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        completed_at REAL,
+        notified_at REAL
+      );
+      CREATE UNIQUE INDEX idx_v2_idempotency ON relay_v2_messages(origin, idempotency_key);
+    `)
+    const now = Date.now() / 1000
+    old.prepare(`
+      INSERT INTO relay_v2_messages(
+        message_id, root_id, parent_id, origin, target, kind, body, session_ref,
+        execution_mode, context, topic, idempotency_key, status, attempts,
+        lease_until, last_error, created_at, expires_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      'legacy-active-lease', 'legacy-active-root', null, 'alpha', 'beta', 'request',
+      'in-flight legacy payload', '', 'read', '', '', 'legacy-active-key', 'leased', 1,
+      now + 600, null, now - 10, now + 3600,
+    )
+    old.close()
+
+    store = createV2Store({ dataDir: dir, persist: true, leaseSeconds: 600, maxAttempts: 3 })
+    const migrated = store.get('legacy-active-lease')
+    assert.equal(migrated.status, 'leased')
+    assert.equal(migrated.lease_token, null)
+    store.ack('legacy-active-lease', 'beta', 'completed', null, now, '')
+    assert.equal(store.get('legacy-active-lease').status, 'completed')
+  } finally {
+    try { store?.close() } catch { /* tolerated: Windows sqlite handle linger */ }
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch { /* tolerated: Windows sqlite handle linger */ }
+  }
+})

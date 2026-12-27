@@ -11,32 +11,71 @@
  * Returns `{ file, args }`; call `spawn(file, [...args, ...userArgs], opts)`.
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
-export function resolveCli(cmdName) {
-  if (process.platform !== 'win32') return { file: cmdName, args: [] }
-  const base = cmdName.endsWith('.cmd') ? cmdName : `${cmdName}.cmd`
-  for (const dir of (process.env.PATH || '').split(';')) {
-    if (!dir) continue
-    const full = join(dir, base)
-    if (!existsSync(full)) continue
-    // `%dp0%` / `%~dp0` expand to the .cmd's directory WITH a trailing backslash.
-    const dp0 = /[\\/]$/.test(dir) ? dir : `${dir}\\`
-    const expand = (s) => s.replace(/%dp0%/gi, dp0).replace(/%~dp0/gi, dp0).replace(/\\\\/g, '\\')
-    let content = ''
-    try { content = readFileSync(full, 'utf8') } catch { /* fall through */ }
-    // npm shim: node "%dp0%\node_modules\...\bin\script.js"
-    const nodeScript = content.match(/"([^"]*node_modules[^"]*\.js)"/)
-    if (nodeScript) {
-      return { file: process.execPath, args: [expand(nodeScript[1])] }
+function wrapperError(cmdName, detail) {
+  return new Error(`cannot safely resolve ${cmdName}: ${detail}; migrate to a direct executable or a supported Node/PowerShell wrapper`)
+}
+
+function isPathLike(value) {
+  return /[\\/]/.test(value) || /^[A-Za-z]:/.test(value)
+}
+
+function findWrapper(cmdName, pathValue) {
+  const candidates = []
+  if (isPathLike(cmdName)) {
+    candidates.push(cmdName)
+    if (!cmdName.toLowerCase().endsWith('.cmd')) candidates.push(`${cmdName}.cmd`)
+  } else {
+    const base = cmdName.toLowerCase().endsWith('.cmd') ? cmdName : `${cmdName}.cmd`
+    for (const directory of String(pathValue || '').split(';')) {
+      if (directory) candidates.push(join(directory, base))
     }
-    // PowerShell wrapper: pwsh -NoLogo ... -File "%dp0%\wrapper.ps1" / "%~dp0..."
-    const psWrapper = content.match(/"([^"]*\.ps1)"/i)
-    if (psWrapper) {
-      return { file: 'pwsh.exe', args: ['-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', expand(psWrapper[1])] }
-    }
-    // Last resort: the .cmd itself (needs a shell; used only when nothing else matched).
-    return { file: full, args: [], shell: true }
   }
-  return { file: cmdName, args: [] }
+  return candidates.find((candidate) => existsSync(candidate) && candidate.toLowerCase().endsWith('.cmd'))
+}
+
+function expandWrapperPath(value, wrapperPath) {
+  const marker = /%~?dp0%?/i
+  const cleaned = value.replace(/^"|"$/g, '')
+  if (!marker.test(cleaned)) return cleaned
+  const suffix = cleaned.replace(marker, '').replace(/^[/\\]+/, '')
+  return join(dirname(wrapperPath), ...suffix.split(/[\\/]+/).filter(Boolean))
+}
+
+export function parseWindowsWrapper(wrapperPath, content = readFileSync(wrapperPath, 'utf8')) {
+  const lines = String(content).split(/\r?\n/)
+  const nodeLine = lines.find((line) => /\bnode(?:\.exe)?\b/i.test(line) && /%\*/.test(line))
+  if (nodeLine) {
+    const script = nodeLine.match(/"([^"]+\.m?js)"/i)
+    if (script) return { file: process.execPath, args: [expandWrapperPath(script[1], wrapperPath)] }
+  }
+
+  const powerShellLine = lines.find((line) => /\b(?:pwsh|powershell)(?:\.exe)?\b/i.test(line) && /-File\b/i.test(line) && /%\*/.test(line))
+  if (powerShellLine) {
+    const script = powerShellLine.match(/-File\s+(?:"([^"]+\.ps1)"|([^\s]+\.ps1))/i)
+    if (script) {
+      const interpreter = /\bpowershell(?:\.exe)?\b/i.test(powerShellLine) ? 'powershell.exe' : 'pwsh.exe'
+      return {
+        file: interpreter,
+        args: ['-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', expandWrapperPath(script[1] || script[2], wrapperPath)],
+      }
+    }
+  }
+
+  throw wrapperError(wrapperPath, 'wrapper contents are ambiguous')
+}
+
+export function resolveCli(cmdName, { platform = process.platform, path = process.env.PATH } = {}) {
+  if (typeof cmdName !== 'string' || !cmdName) throw wrapperError(String(cmdName), 'command is empty')
+  if (platform !== 'win32') return { file: cmdName, args: [] }
+  const wrapperPath = findWrapper(cmdName, path)
+  if (!wrapperPath) return { file: cmdName, args: [] }
+  let content
+  try {
+    content = readFileSync(wrapperPath, 'utf8')
+  } catch (error) {
+    throw wrapperError(wrapperPath, `wrapper cannot be read: ${error.message}`)
+  }
+  return parseWindowsWrapper(wrapperPath, content)
 }

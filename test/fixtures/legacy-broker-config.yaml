@@ -1,0 +1,23 @@
+# Legacy broker configuration retained for compatibility coverage.
+broker:
+  host: 127.0.0.1
+  port: 19121
+  secret: legacy-test-secret
+  messageTtlDays: 7
+  persist: true
+  storage: sqlite
+  dataDir: ./legacy-data
+  leaseSeconds: 600
+  maxAttempts: 3
+  notifyFailedToSender: true
+  rateLimitLoopback: 600
+  rateLimitRemote: 120
+
+security:
+  lockAfterFailures: 5
+  lockMinutes: 5
+
+agents:
+  codex:
+    allowed_targets: [dsh]
+    wake_command: "node adapters/relay-agent.mjs --agent codex --once"

@@ -2,8 +2,8 @@
  * v2/v3 wire-protocol routes (docs/PROTOCOL-V2.md) — messages, pull, ack,
  * lease renew, status, recent, query and the admin helpers.
  *
- * Every handler responds; the caller only needs to know whether the request
- * was claimed. 2026-08-29 split out of server.js.
+ * Handlers map protocol and storage failures to JSON responses. 2026-08-29
+ * split out of server.js.
  */
 import {
   PROTOCOL_VERSION as V2_VERSION,
@@ -15,34 +15,100 @@ import {
   PRESENCE_STALE_SECONDS,
   MAX_WAIT_SECONDS,
   RelayMessage,
-  codePointLength,
-  truncateCodePoints,
 } from './protocol.js'
 import { sendJson, errorBody, parseJsonObject, cryptoRandomHex } from './http-utils.js'
-import { v2CanSend, v2PublicMessage } from './v2-auth.js'
+import { MAX_AGENT_CHARS, v2CanSend, v2PublicMessage } from './v2-auth.js'
+
+const FIELD_LIMITS = {
+  agent: MAX_AGENT_CHARS, origin: MAX_AGENT_CHARS, target: MAX_AGENT_CHARS,
+  kind: 32, execution_mode: 32, status: 32, outcome: 32,
+  root_id: 64, match_root_id: 64, message_id: 128, parent_id: 128, lease_token: 128,
+  body: V2_MAX_BODY, context: V2_MAX_BODY, session_ref: 300, topic: 200, idempotency_key: 120, error: 300,
+}
+
+function validTextField(res, field, value) {
+  if (typeof value !== 'string') {
+    sendJson(res, 400, errorBody('bad_request', `${field} must be a string`))
+    return false
+  }
+  const max = FIELD_LIMITS[field]
+  if (value.length <= max) return true
+  let offset = 0
+  for (let count = 0; count < max && offset < value.length; count++) {
+    offset += value.codePointAt(offset) > 0xffff ? 2 : 1
+  }
+  if (offset === value.length) return true
+  sendJson(res, 413, errorBody('field_too_long', `${field} exceeds ${max} code points`))
+  return false
+}
+
+function readRequest(rawBody, res, { agent, fields = [] }) {
+  const parsed = parseJsonObject(rawBody)
+  if (!parsed) {
+    sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
+    return null
+  }
+  if (agent !== undefined && parsed.agent !== undefined) {
+    if (!validTextField(res, 'agent', parsed.agent)) return null
+    if (parsed.agent.trim().toLowerCase() !== agent) {
+      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
+      return null
+    }
+  }
+  for (const field of fields) {
+    if (parsed[field] != null && !validTextField(res, field, parsed[field])) return null
+  }
+  return parsed
+}
+
+function sendStoreError(res, error) {
+  if (error?.code === 'forbidden') {
+    sendJson(res, 403, errorBody('forbidden', 'message is not assigned to this agent'))
+    return
+  }
+  if (error?.code === 'lease_mismatch' || (!error?.code && error?.message === 'lease is no longer active')) {
+    sendJson(res, 409, errorBody('lease_mismatch', 'lease is no longer active'))
+    return
+  }
+  if (error?.code === 'bad_request') {
+    sendJson(res, 400, errorBody('bad_request', 'request could not be accepted'))
+    return
+  }
+  console.error(`[relay-broker] store operation failed${error?.code ? ` (${error.code})` : ''}`)
+  sendJson(res, 503, errorBody('busy', 'internal broker error'))
+}
+
+function notifyFailedSendersSafely(notifyFailedSenders) {
+  if (typeof notifyFailedSenders !== 'function') return
+  try {
+    notifyFailedSenders()
+  } catch {
+    console.error('[relay-broker] failed to scan undelivered message notices')
+  }
+}
 
 /**
  * @param {object} deps
- * @param {(agent: string) => void} [deps.wakeAgent] - hand a waiting long-poll
- *   puller its freshly created message (see broker/src/server.js).
+ * @param {(agent: string, opts: object) => boolean} [deps.wakeAgent] - wake a
+ *   held long-poll or start the target worker (see broker/src/server.js).
  * @param {(agent: string, opts: object) => Promise<object[]>} [deps.waitFor] -
  *   hold a pull request until a message arrives or `waitSeconds` elapses.
  */
 export async function handleV2Routes({ config, storeV2, agent, req, res, path, rawBody, notifyFailedSenders, wakeAgent, waitFor }) {
   if (req.method === 'POST' && path === '/v1/messages') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    const origin = String(parsed.origin || '').trim().toLowerCase()
-    const target = String(parsed.target || '').trim().toLowerCase()
-    const kind = String(parsed.kind || '').trim().toLowerCase()
-    const body = String(parsed.body || '').trim()
-    const sessionRef = truncateCodePoints(parsed.session_ref, 300)
-    const idempotencyKey = String(parsed.idempotency_key || '').trim().slice(0, 120)
-    const parentId = parsed.parent_id ? String(parsed.parent_id).trim() : null
-    const executionMode = String(parsed.execution_mode || 'read').trim().toLowerCase()
+    const parsed = readRequest(rawBody, res, {
+      fields: ['origin', 'target', 'kind', 'body', 'session_ref', 'idempotency_key', 'parent_id',
+        'root_id', 'execution_mode', 'topic', 'context'],
+    })
+    if (!parsed) return
+    const origin = (parsed.origin ?? '').trim().toLowerCase()
+    const target = (parsed.target ?? '').trim().toLowerCase()
+    const kind = (parsed.kind ?? '').trim().toLowerCase()
+    const body = (parsed.body ?? '').trim()
+    const sessionRef = parsed.session_ref ?? ''
+    const idempotencyKey = (parsed.idempotency_key ?? '').trim()
+    const parentId = parsed.parent_id ? parsed.parent_id.trim() : null
+    const executionMode = (parsed.execution_mode || 'read').trim().toLowerCase()
     let allowSharedWrite = false
     if (parsed.allow_shared_write !== undefined) {
       if (typeof parsed.allow_shared_write !== 'boolean') {
@@ -59,15 +125,15 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
       sendJson(res, 400, errorBody('bad_request', 'invalid message kind'))
       return
     }
-    if (!body || codePointLength(body) > V2_MAX_BODY || !idempotencyKey) {
+    if (!body || !idempotencyKey) {
       sendJson(res, 400, errorBody('bad_request', 'message body or idempotency key is invalid'))
       return
     }
     const now = Date.now() / 1000
     const requestedTtl = Math.floor(Number(parsed.ttl_seconds) || V2_TTL_DEFAULT)
     const ttl = Math.max(V2_TTL_MIN, Math.min(requestedTtl, V2_TTL_MAX))
-    const topic = truncateCodePoints(parsed.topic, 200)
-    let rootId = parsed.root_id ? String(parsed.root_id) : null
+    const topic = parsed.topic ?? ''
+    let rootId = parsed.root_id || null
     let sessionRefFinal = sessionRef
     let executionModeFinal = executionMode
     let topicFinal = topic
@@ -113,13 +179,18 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
       created_at: now,
       expires_at: now + ttl,
       execution_mode: executionModeFinal,
-      context: truncateCodePoints(parsed.context, V2_MAX_BODY),
+      context: parsed.context ?? '',
       topic: topicFinal,
       allow_shared_write: kind === 'request' ? allowSharedWrite : false,
     })
-    const { message_id, created } = storeV2.create(message, idempotencyKey)
+    const { message_id, created, root_id: storedRootId } = storeV2.create(message, idempotencyKey)
+    const acceptedRootId = storedRootId ?? (created ? message.root_id : storeV2.get(message_id)?.root_id)
+    if (acceptedRootId == null) {
+      sendJson(res, 503, errorBody('busy', 'original message unavailable; retry with the same idempotency key'))
+      return
+    }
     const willWake = created && typeof wakeAgent === 'function'
-      ? wakeAgent(target, { messageId: message_id, rootId: message.root_id }) === true
+      ? wakeAgent(target, { messageId: message_id, rootId: acceptedRootId }) === true
       : false
     // Presence is reported on every accepted send so the caller learns *now*
     // that nobody is listening, instead of discovering it an hour later after
@@ -132,7 +203,7 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
     sendJson(res, 200, {
       message_id,
       created,
-      root_id: message.root_id,
+      root_id: acceptedRootId,
       protocol_version: V2_VERSION,
       target_online: targetOnline,
       last_seen_at: lastSeenAt,
@@ -149,15 +220,8 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
   }
 
   if (req.method === 'POST' && path === '/v1/pull') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
+    const parsed = readRequest(rawBody, res, { agent, fields: ['match_root_id'] })
+    if (!parsed) return
     let limit = 8
     if (parsed.limit !== undefined) {
       const rawLimit = Number(parsed.limit)
@@ -188,9 +252,9 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
       waitSeconds = Math.min(raw, MAX_WAIT_SECONDS)
     }
     // Optional targeted claim: only messages belonging to one conversation.
-    const matchRootId = truncateCodePoints(parsed.match_root_id, 64).trim()
+    const matchRootId = (parsed.match_root_id ?? '').trim()
     const claim = { limit, leaseSeconds, matchRootId }
-    notifyFailedSenders() // surface expired/failed requests to their senders
+    if (config.notifyFailedToSender !== false) notifyFailedSendersSafely(notifyFailedSenders)
     let messages = storeV2.pull(agent, Date.now() / 1000, claim)
     if (!messages.length && waitSeconds > 0 && typeof waitFor === 'function') {
       messages = await waitFor(agent, { ...claim, waitSeconds, res })
@@ -201,47 +265,38 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
   }
 
   if (req.method === 'POST' && path === '/v1/ack') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
-    const messageId = String(parsed.message_id || '').trim()
-    const outcome = String(parsed.outcome || '').trim().toLowerCase()
-    const error = String(parsed.error || '').slice(0, 300)
-    const leaseToken = String(parsed.lease_token || '').trim()
+    const parsed = readRequest(rawBody, res, { agent, fields: ['message_id', 'outcome', 'error'] })
+    if (!parsed) return
+    const messageId = (parsed.message_id ?? '').trim()
+    const outcome = (parsed.outcome ?? '').trim().toLowerCase()
+    const error = parsed.error ?? ''
+    const { lease_token: leaseToken = '' } = parsed
+    const requireLeaseToken = config.requireLeaseToken === true
     if (!messageId) {
       sendJson(res, 400, errorBody('bad_request', 'message_id is required'))
       return
     }
-    try {
-      storeV2.ack(messageId, agent, outcome, error, Date.now() / 1000, leaseToken)
-    } catch (err) {
-      const status = err.code === 'forbidden' ? 403 : err.code === 'lease_mismatch' ? 409 : 400
-      sendJson(res, status, errorBody(err.code ?? 'bad_request', err.message))
+    if (typeof leaseToken !== 'string' || (requireLeaseToken && !leaseToken.trim())) {
+      sendJson(res, 409, errorBody('lease_mismatch', 'a valid lease_token is required'))
       return
     }
-    if (outcome === 'retry') notifyFailedSenders() // a retry may have just exhausted the attempts
+    if (!validTextField(res, 'lease_token', leaseToken)) return
+    try {
+      storeV2.ack(messageId, agent, outcome, error, Date.now() / 1000, leaseToken, requireLeaseToken)
+    } catch (err) {
+      sendStoreError(res, err)
+      return
+    }
+    if (outcome === 'retry') notifyFailedSendersSafely(notifyFailedSenders) // a retry may have just exhausted the attempts
     sendJson(res, 200, { ok: true })
     return
   }
 
   if (req.method === 'POST' && path === '/v1/lease/renew') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
-    const messageId = String(parsed.message_id || '').trim()
-    const leaseToken = String(parsed.lease_token || '').trim()
+    const parsed = readRequest(rawBody, res, { agent, fields: ['message_id', 'lease_token'] })
+    if (!parsed) return
+    const messageId = (parsed.message_id ?? '').trim()
+    const leaseToken = (parsed.lease_token ?? '').trim()
     if (!messageId || !leaseToken) {
       sendJson(res, 400, errorBody('bad_request', 'message_id and lease_token are required'))
       return
@@ -250,51 +305,41 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
       const leaseUntil = storeV2.renewLease(messageId, agent, leaseToken, Date.now() / 1000, parsed.lease_seconds)
       sendJson(res, 200, { ok: true, lease_until: leaseUntil })
     } catch (err) {
-      sendJson(res, err.code === 'lease_mismatch' ? 409 : 400, errorBody(err.code ?? 'bad_request', err.message))
+      sendStoreError(res, err)
     }
     return
   }
 
   if (req.method === 'POST' && path === '/v1/status') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed || !Array.isArray(parsed.message_ids)) {
+    const parsed = readRequest(rawBody, res, { agent })
+    if (!parsed) return
+    if (!Array.isArray(parsed.message_ids)) {
       sendJson(res, 400, errorBody('bad_request', 'message_ids array is required'))
       return
     }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
     const ids = parsed.message_ids.map(String).filter(Boolean).slice(0, 100)
+    for (const id of ids) {
+      if (!validTextField(res, 'message_id', id)) return
+    }
     sendJson(res, 200, { messages: storeV2.statusFor(agent, ids) })
     return
   }
 
   if (req.method === 'POST' && path === '/v1/recent') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
-    const limit = Number.isFinite(Number(parsed.limit)) ? Math.max(1, Math.min(Math.floor(Number(parsed.limit)) || 20, 50)) : 20
+    const parsed = readRequest(rawBody, res, { agent })
+    if (!parsed) return
+    const limit = Number.isFinite(Number(parsed.limit))
+      ? Math.max(1, Math.min(Math.floor(Number(parsed.limit)) || 20, 50))
+      : 20
     sendJson(res, 200, { messages: storeV2.recentFor(agent, Date.now() / 1000, limit) })
     return
   }
 
   if (req.method === 'POST' && path === '/v1/messages/query') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
+    const parsed = readRequest(rawBody, res, {
+      agent, fields: ['message_id', 'root_id', 'origin', 'target', 'kind', 'status', 'topic'],
+    })
+    if (!parsed) return
     let since
     if (parsed.since !== undefined) {
       since = Number(parsed.since)
@@ -319,16 +364,11 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
   }
 
   if (req.method === 'POST' && path === '/v1/admin/status') {
-    const parsed = parseJsonObject(rawBody)
-    if (!parsed) {
-      sendJson(res, 400, errorBody('bad_request', 'body must be a JSON object'))
-      return
-    }
-    if (parsed.agent !== undefined && String(parsed.agent).trim().toLowerCase() !== agent) {
-      sendJson(res, 403, errorBody('forbidden', 'agent does not match authenticated identity'))
-      return
-    }
-    const limit = Number.isFinite(Number(parsed.limit)) ? Math.max(1, Math.min(Math.floor(Number(parsed.limit)), 100)) : 50
+    const parsed = readRequest(rawBody, res, { agent })
+    if (!parsed) return
+    const limit = Number.isFinite(Number(parsed.limit))
+      ? Math.max(1, Math.min(Math.floor(Number(parsed.limit)), 100))
+      : 50
     const messages = storeV2.stuckFor(agent, Date.now() / 1000, limit)
     sendJson(res, 200, { agent, messages })
     return
@@ -338,8 +378,9 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
   // listed in `security.admin_agents` may act on anything, everyone else
   // only on their own side of an unfinished request.
   if (req.method === 'POST' && path === '/v1/admin/requeue') {
-    const parsed = parseJsonObject(rawBody)
-    const messageId = String(parsed?.message_id || '').trim()
+    const parsed = readRequest(rawBody, res, { fields: ['message_id'] })
+    if (!parsed) return
+    const messageId = (parsed.message_id ?? '').trim()
     if (!messageId) {
       sendJson(res, 400, errorBody('bad_request', 'message_id is required'))
       return
@@ -365,8 +406,9 @@ export async function handleV2Routes({ config, storeV2, agent, req, res, path, r
   }
 
   if (req.method === 'POST' && path === '/v1/admin/cancel') {
-    const parsed = parseJsonObject(rawBody)
-    const messageId = String(parsed?.message_id || '').trim()
+    const parsed = readRequest(rawBody, res, { fields: ['message_id'] })
+    if (!parsed) return
+    const messageId = (parsed.message_id ?? '').trim()
     if (!messageId) {
       sendJson(res, 400, errorBody('bad_request', 'message_id is required'))
       return

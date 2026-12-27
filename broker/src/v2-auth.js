@@ -1,15 +1,22 @@
 /**
- * Stateless v2/v3 request verification and per-agent authorization ACLs
- * (2026-08-29 split out of server.js). The stateful v1.1 authenticator with
- * rate limiting lives in auth.js; the HTTP server glues both together.
+ * Stateless v2/v3 request verification and per-agent routing ACLs.
+ * Legacy v1 rate-limit and lockout settings are accepted for configuration
+ * compatibility but ignored. This module enforces neither mechanism.
  */
 import {
   SIGNATURE_HEADERS as V2_HEADERS,
   MAX_CLOCK_SKEW_SECONDS as V2_SKEW,
+  codePointLength,
   verifySignature as verifyV2Signature,
 } from './protocol.js'
 
-/** Per-agent routing ACL (v1.1). Absent entry / null targets = allow all. */
+export const MAX_AGENT_CHARS = 64
+
+/**
+ * @internal Compatibility export for legacy callers. Current routes use
+ * v2CanSend for mode-aware checks. Missing entries and null targets preserve
+ * the legacy allow-all behavior.
+ */
 export function canSend(config, from, to) {
   const entry = config.agents?.[from]
   if (entry && entry.allowedTargets) return entry.allowedTargets.includes(to)
@@ -21,7 +28,7 @@ export function isV2Request(req) {
   return req.headers[V2_HEADERS.agent] !== undefined
 }
 
-/** An agent's keyring: explicit `keys`, its single secret, or the shared one. */
+/** Return an agent's configured keyring; verification supplies the shared fallback. */
 export function keyRingFor(config, entry) {
   if (entry?.keys) return entry.keys
   if (entry?.secret) return { legacy: { secret: entry.secret, notAfter: null } }
@@ -57,6 +64,9 @@ export function verifyV2Request(req, rawBody, config) {
   if (!agent || !timestamp || !signature) {
     return { ok: false, status: 401, code: 'unauthenticated', message: 'missing authentication headers' }
   }
+  if (codePointLength(agent) > MAX_AGENT_CHARS) {
+    return { ok: false, status: 431, code: 'field_too_long', message: `agent header exceeds ${MAX_AGENT_CHARS} characters` }
+  }
   const entry = config.agents?.[agent]
   if (!entry && isolatedAuth(config)) {
     return { ok: false, status: 401, code: 'unknown_agent', message: 'agent is not configured' }
@@ -73,8 +83,7 @@ export function verifyV2Request(req, rawBody, config) {
   if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > V2_SKEW) {
     return { ok: false, status: 401, code: 'unauthenticated', message: 'timestamp skew' }
   }
-  const body = Buffer.from(rawBody || '', 'utf8')
-  if (!verifyV2Signature(agent, keyCfg.secret, req.method ?? 'GET', req.url ?? '/', timestamp, body, signature, keyId)) {
+  if (!verifyV2Signature(agent, keyCfg.secret, req.method ?? 'GET', req.url ?? '/', timestamp, rawBody ?? '', signature, keyId)) {
     return { ok: false, status: 401, code: 'unauthenticated', message: 'invalid signature' }
   }
   return { ok: true, agent }
@@ -105,7 +114,7 @@ export function v2PublicMessage(m) {
 
 /**
  * v2 per-mode ACL (self-use compatible). An agent without a config entry may
- * send read/continue to anyone (v1-compatible permissive default) but **write
+ * send read/continue to anyone (legacy-compatible permissive default) but **write
  * is always closed unless explicitly granted** via allowed_write_targets.
  */
 export function v2CanSend(config, from, to, mode) {
@@ -115,6 +124,6 @@ export function v2CanSend(config, from, to, mode) {
   if (mode === 'write') list = entry.allowedWriteTargets ?? []
   else if (mode === 'continue') list = entry.allowedContinueTargets ?? entry.allowedTargets
   else list = entry.allowedReadTargets ?? entry.allowedTargets
-  if (list == null) return true // no ACL restriction → allow all (v1 default)
+  if (list == null) return true // no ACL restriction → allow all (legacy default)
   return list.includes(to)
 }

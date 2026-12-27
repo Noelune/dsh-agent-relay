@@ -1,0 +1,21 @@
+# Legacy broker config fixture from the pre-F container layout.
+broker:
+  host: 127.0.0.1
+  port: 19121
+  secret: CHANGE_ME_RUN_SETUP_INIT
+  messageTtlDays: 7
+  persist: true
+  dataDir: ./data
+  leaseSeconds: 600
+  maxAttempts: 3
+  notifyFailedToSender: true
+  rateLimitLoopback: 600
+  rateLimitRemote: 120
+
+security:
+  lockAfterFailures: 5
+  lockMinutes: 5
+
+agents:
+  beta:
+    wake_command: node adapters/relay-agent.mjs --agent beta --once

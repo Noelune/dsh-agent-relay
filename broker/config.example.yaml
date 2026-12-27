@@ -3,28 +3,32 @@
 # NEVER commit config.yaml — it contains your shared secret.
 
 broker:
-  host: 127.0.0.1          # loopback only — the broker is not a network service
+  host: 127.0.0.1          # default loopback; expose only behind a trusted boundary
   port: 19121
+  # /healthz detail policy: local (default), full, or minimal.
+  healthzDetail: local
   secret: CHANGE_ME_RUN_SETUP_INIT
-  messageTtlDays: 7        # unread messages are kept this long
+  messageTtlDays: 7        # undelivered notices are retained for at least this long
   persist: true            # persistence (survives restarts)
   storage: sqlite          # the only engine; requires Node >= 22.13 (built-in SQLite)
   dataDir: ./data          # where relay-v2.db (+ WAL) lives
-  leaseSeconds: 600        # v2 pull lease default
-  maxAttempts: 3           # v2 delivery attempts before a request fails
+  leaseSeconds: 600        # pull lease default in seconds (v2/v3)
+  requireLeaseToken: false # reject /v1/ack without lease_token after clients migrate
+  maxAttempts: 3           # delivery attempts before a request fails
   notifyFailedToSender: true  # send an "undelivered" reply when a request fails
-                           # Notes: an unacknowledged request is retained for
-                           # 7 days by default (it no longer dies after one hour
-                           # just because the recipient's app was closed), and
-                           # the notice above is emitted by a 60 s server-side
-                           # sweep — it does not wait for someone to poll.
+                           # messageTtlDays is the minimum retention for that
+                           # notice. Request expiry is set per message with
+                           # ttl_seconds (the protocol default applies when omitted).
+                           # Notices are emitted by a 60 s server-side sweep plus
+                           # opportunistic pull/ACK checks; this does not wait for
+                           # someone to poll.
 
 security:
   # admin_agents: [ops]    # may requeue/cancel ANY message (others only their
                           # own side: recipient requeues, originator cancels)
 
-# Optional v2 per-mode routing ACL. An agent with an entry may only send to
-# the targets in its mode's whitelist; write is opt-in (empty = closed).
+# Optional per-agent routing ACL. An agent with an entry may only send to
+# the targets allowed for each mode; write is opt-in (empty = closed).
 # A member with no entry may send read/continue to anyone; write stays closed.
 # v3 clients (X-Agent-Relay-Key-Id header) verify against a keyring; the
 # implicit `legacy` key is the agent's single secret, so one config serves
@@ -36,12 +40,19 @@ security:
 #     allowed_continue_targets: [beta]
 #     allowed_write_targets: []    # write closed unless granted
 #     # Reachable-while-offline: when a message lands for an agent nobody is
-#     # polling, the broker starts this command once (stdout/stderr ignored, one
+#     # polling, the broker starts this command once (stdout ignored, stderr
+#     # captured briefly for failure diagnostics, one
 #     # in-flight wake per agent). Placeholders: {agent} {message_id} {root_id}.
-#     # AGENT_RELAY_AGENT / AGENT_RELAY_SECRET / AGENT_RELAY_BROKER_URL are put
+#     # AGENT_RELAY_AGENT / AGENT_RELAY_MESSAGE_ID / AGENT_RELAY_ROOT_ID /
+# AGENT_RELAY_SECRET / AGENT_RELAY_BROKER_URL are put
 #     # in the child's environment — never on the command line, which is world-
 #     # readable in the process list.
-#     wake_command: node C:/path/to/dsh-agent-relay/adapters/relay-agent.mjs --once
+#     # Preferred no-shell form: inline JSON array, executable first, then one
+#     # string per argument. Spaces and commas inside an argument are literal.
+#     wake_argv: ["node", "C:/path/to/dsh-agent-relay/adapters/relay-agent.mjs", "--agent", "{agent}", "--once"]
+#     # Legacy alternative (use instead of wake_argv). Shell operators are
+#     # rejected; migrate such commands to an explicit wake_argv array.
+#     wake_command: "node C:/path/to/dsh-agent-relay/adapters/relay-agent.mjs --agent {agent} --once"
 #     keys:                        # optional v3 keyring (key rotation)
 #       legacy:
 #         secret: <hex>            # same as `secret` above

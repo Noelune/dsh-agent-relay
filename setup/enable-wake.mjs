@@ -2,11 +2,12 @@
 /**
  * enable-wake — turn a member into a reachable-without-a-daemon member.
  *
- * Adds a `wake_command` line to that member's block in the broker config, so the
- * broker starts a headless worker when a message lands for it while it is not
- * polling. Dry-run by default: this command **spends money when applied** (the
- * worker runs the real agent CLI), so it prints exactly what it would write and
- * requires --apply.
+ * Writes a structured `wake_argv` entry for an on-demand worker and preserves
+ * existing `wake_command` entries. The current broker consumer still reads the
+ * legacy string form, so existing `wake_command` entries remain authoritative
+ * until the structured consumer is deployed. Dry-run by default; applying it
+ * starts the real agent CLI and may spend money, so it prints exactly what it
+ * would write and requires --apply.
  *
  *   node setup/enable-wake.mjs --agent codex
  *   node setup/enable-wake.mjs --agent codex --apply
@@ -25,6 +26,10 @@ const NODE = process.execPath
 const DEFAULT_CONFIG = join(homedir(), '.dsh', 'relay-broker', 'config-19121.yaml')
 const BACKENDS = ['codex', 'claude']
 
+function quoteLegacyArg(value) {
+  return `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
 function parseArgs(argv) {
   const out = { apply: false }
   for (let i = 0; i < argv.length; i++) {
@@ -36,15 +41,33 @@ function parseArgs(argv) {
   return out
 }
 
-/** The worker command: claims what is queued, answers, exits when the queue is dry. */
+/** The structured worker argv: claims what is queued, answers, exits when the queue is dry. */
+export function wakeArgvFor(agent, { backend = agent, cwd = homedir(), repo = REPO, node = NODE } = {}) {
+  const backendCmd = [node, join(repo, 'adapters', 'backends', `${backend}-backend.mjs`)]
+    .map(quoteLegacyArg)
+    .join(' ')
+  return [
+    node,
+    join(repo, 'adapters', 'relay-agent.mjs'),
+    '--once',
+    '--max-tasks',
+    '4',
+    '--backend-cmd',
+    backendCmd,
+    '--cwd',
+    cwd,
+  ]
+}
+
+/** Legacy string form retained for old broker configs and compatibility tests. */
 export function wakeCommandFor(agent, { backend = agent, cwd = homedir(), repo = REPO, node = NODE } = {}) {
   const backendCmd = `${node} ${join(repo, 'adapters', 'backends', `${backend}-backend.mjs`)}`
   return `${node} ${join(repo, 'adapters', 'relay-agent.mjs')} --once --max-tasks 4 `
     + `--backend-cmd "${backendCmd}" --cwd ${cwd}`
 }
 
-/** Insert (or report) `wake_command:` lines under each requested agent block. */
-export function planWakeConfig(text, agents, commands) {
+/** Insert (or report) wake argv/legacy lines under each requested agent block. */
+export function planWakeConfig(text, agents, wakeValues) {
   const lines = text.split(/\r?\n/)
   const plan = []
   const out = [...lines]
@@ -56,12 +79,15 @@ export function planWakeConfig(text, agents, commands) {
     }
     let end = start + 1
     while (end < out.length && /^ {4}\S/.test(out[end])) end++
-    const existing = out.slice(start + 1, end).find((l) => /^\s+wake_command:/.test(l))
+    const existing = out.slice(start + 1, end).find((l) => /^\s+wake_(?:argv|command):/.test(l))
     if (existing) {
       plan.push({ agent, status: 'already', line: existing.trim() })
       continue
     }
-    const line = `    wake_command: "${commands[agent]}"`
+    const value = wakeValues[agent]
+    const line = Array.isArray(value)
+      ? `    wake_argv: ${JSON.stringify(value)}`
+      : `    wake_command: "${value}"`
     out.splice(end, 0, line)
     plan.push({ agent, status: 'add', line })
   }
@@ -88,8 +114,8 @@ export async function main(argv = process.argv.slice(2)) {
     console.error(`当前成员：${configured.join(', ')}`)
     return 2
   }
-  const commands = Object.fromEntries(wanted.map((a) => [a, wakeCommandFor(a, { cwd: flags.cwd })]))
-  const { text, plan } = planWakeConfig(raw, wanted, commands)
+  const wakeArgv = Object.fromEntries(wanted.map((a) => [a, wakeArgvFor(a, { cwd: flags.cwd })]))
+  const { text, plan } = planWakeConfig(raw, wanted, wakeArgv)
   for (const item of plan) {
     if (item.status === 'add') console.log(`+ ${item.agent}\n  ${item.line.trim()}`)
     else console.log(`= ${item.agent} · ${item.status}${item.line ? ' → ' + item.line : ''}`)

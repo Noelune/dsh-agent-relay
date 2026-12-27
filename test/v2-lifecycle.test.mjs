@@ -94,7 +94,10 @@ test('retry re-queues; exceeding maxAttempts marks failed; admin requeue revives
   // ack pushes it to failed.
   const retryRes = await ack('beta', messageId, 'retry', 'worker crashed')
   assert.equal(retryRes.status, 200)
-  assert.equal(v2Store.get(messageId).status, 'failed')
+  const failed = v2Store.get(messageId)
+  assert.equal(failed.status, 'failed')
+  assert.ok(failed.notified_at, 'an exhausted retry must notify without waiting for the periodic sweep')
+  assert.equal(v2Store.queryMessages('alpha', { root_id: failed.root_id, kind: 'reply' }).length, 1)
 
   // requeue (admin) revives it to queued with attempts reset.
   const reqRes = await v2Fetch('beta', 'POST', '/v1/admin/requeue', { agent: 'beta', message_id: messageId })
@@ -133,30 +136,27 @@ test('cancel marks a queued message completed and stops delivery', async () => {
   assert.ok(!after.some((m) => m.message_id === messageId), 'cancelled message must not be delivered')
 })
 
-test('store-v2 cleanup: past expires_at becomes expired; expired lease re-queues', () => {
+test('cleanup respects time boundaries, reclaims a real lease and fails exhausted attempts', (context) => {
+  const store = createV2Store({ persist: false, maxAttempts: 2, leaseSeconds: 15 })
+  context.after(() => store.close())
   const now = Date.now() / 1000
-  const expiredId = v2Store.create(
-    {
-      message_id: 'e'.repeat(32), root_id: 'f'.repeat(32), parent_id: null,
-      origin: 'alpha', target: 'beta', kind: 'request', body: 'too late',
-      session_ref: 's', created_at: now - 7200, expires_at: now - 3600, execution_mode: 'read',
-    },
-    'life:expired',
-  ).message_id
-  const leasedId = v2Store.create(
-    {
-      message_id: 'g'.repeat(32), root_id: 'h'.repeat(32), parent_id: null,
-      origin: 'alpha', target: 'beta', kind: 'request', body: 'lease ran out',
-      session_ref: 's', created_at: now, expires_at: now + 3600, execution_mode: 'read',
-    },
-    'life:leasere',
-  ).message_id
-  // Manually lease the second message with an expired lease.
-  const leased = v2Store.get(leasedId)
-  leased.status = 'leased'
-  leased.lease_until = now - 10
-  v2Store.cleanup(now)
-  assert.equal(v2Store.get(expiredId).status, 'expired')
-  assert.equal(v2Store.get(leasedId).status, 'queued')
-  assert.equal(v2Store.get(leasedId).lease_until, null)
+  const request = { origin: 'alpha', target: 'beta', kind: 'request', created_at: now, expires_at: now + 3600 }
+  store.create({ ...request, message_id: 'leased' }, 'life:lease')
+  const [first] = store.pull('beta', now)
+  store.create({ ...request, message_id: 'expires', expires_at: first.lease_until }, 'life:expired')
+  store.cleanup(first.lease_until)
+  assert.equal(store.get('expires').status, 'queued')
+  assert.equal(store.get('leased').status, 'leased')
+
+  store.cleanup(first.lease_until + 1)
+  assert.equal(store.get('expires').status, 'expired')
+  assert.equal(store.get('leased').status, 'queued')
+  assert.equal(store.get('leased').lease_until, null)
+  const [second] = store.pull('beta', first.lease_until + 1)
+  assert.equal(second.attempts, 2)
+  store.cleanup(second.lease_until + 1)
+  assert.equal(store.get('leased').status, 'failed')
+  assert.deepEqual(store.getFailedToNotify().map((row) => row.message_id).sort(), ['expires', 'leased'])
+  store.markNotified('expires', second.lease_until + 1)
+  assert.deepEqual(store.getFailedToNotify().map((row) => row.message_id), ['leased'])
 })

@@ -1,0 +1,19 @@
+{
+  "pull": {
+    "method": "POST",
+    "path": "/v1/pull",
+    "payload": {
+      "agent": "beta",
+      "limit": 1
+    }
+  },
+  "ack": {
+    "method": "POST",
+    "path": "/v1/ack",
+    "payload": {
+      "agent": "beta",
+      "message_id": "legacy-message-1",
+      "outcome": "completed"
+    }
+  }
+}

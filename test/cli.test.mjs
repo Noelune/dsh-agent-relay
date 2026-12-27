@@ -1,7 +1,6 @@
 /**
- * CLI surface for the v2/v3 protocol: one request per read command, a
- * broker-held long-poll for `pull --wait`, and reachability in the exit code so
- * shell scripts can branch on it without parsing JSON.
+ * CLI surface for the v2/v3 protocol: held pulls, combined status snapshots,
+ * request retries, delivery outcomes and command-specific exit codes.
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,7 +13,7 @@ import { dirname, join } from 'node:path'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const cliPath = join(repoRoot, 'adapters', 'cli', 'relay.mjs')
-const SECRET = 'a'.repeat(64)
+const SECRET = 'x1'
 
 function json(res, payload, status = 200) {
   res.writeHead(status, { 'content-type': 'application/json' })
@@ -32,9 +31,10 @@ async function withMockBroker(handler, run) {
   }
 }
 
-function runCli(args, brokerUrl) {
+function runCli(args, brokerUrl, jsonOutput = true) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(process.execPath, [cliPath, 'v2', ...args, '--broker', brokerUrl, '--agent', 'cli-test', '--secret', SECRET, '--json'])
+    const outputFlag = jsonOutput ? ['--json'] : []
+    const child = spawn(process.execPath, [cliPath, 'v2', ...args, '--broker', brokerUrl, '--agent', 'cli-test', '--secret', SECRET, ...outputFlag])
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk })
@@ -48,7 +48,6 @@ function runCli(args, brokerUrl) {
 function runBareCli(args, home, extra = []) {
   return new Promise((resolvePromise, rejectPromise) => {
     const env = { ...process.env, HOME: home, USERPROFILE: home }
-    // Unset, not empty: an empty string would win over the config file lookup.
     for (const key of ['DSH_RELAY_BROKER_URL', 'DSH_RELAY_AGENT', 'DSH_RELAY_SECRET', 'DSH_RELAY_SECRET_ENV', 'DSH_RELAY_SECRET_ENV_FILE', 'DSH_RELAY_SECRET_REF', 'DSH_RELAY_VAULT_MODULE', 'DSH_RELAY_KEY_ID']) delete env[key]
     const child = spawn(process.execPath, [cliPath, 'v2', ...args, ...extra, '--json'], { env })
     let stdout = ''
@@ -157,6 +156,97 @@ test('send reports presence and exits 3 when the peer cannot be reached', async 
   })
 })
 
+test('send reuses an explicit idempotency key and preserves duplicate identity', async () => {
+  const requests = []
+  await withMockBroker((req, res) => {
+    if (req.url === '/v1/messages') {
+      let raw = ''
+      req.on('data', (chunk) => { raw += chunk })
+      req.on('end', () => {
+        requests.push(JSON.parse(raw))
+        json(res, {
+          message_id: 'm1', created: requests.length === 1, root_id: 'r1',
+          target_online: true, will_wake: false,
+        })
+      })
+      return
+    }
+    if (req.url === '/v1/status') return json(res, { messages: [{ message_id: 'm1', root_id: 'r1' }] })
+    return json(res, { error: { code: 'not_found', message: 'x1' } }, 404)
+  }, async (brokerUrl) => {
+    const first = await runCli(['send', 'peer', 'x1', '--idempotency-key', 'x2'], brokerUrl)
+    const duplicate = await runCli(['send', 'peer', 'x2', '--idempotency-key', 'x2'], brokerUrl)
+    assert.equal(first.status, 0, first.stderr)
+    assert.equal(duplicate.status, 0, duplicate.stderr)
+    assert.equal(JSON.parse(first.stdout).message_id, 'm1')
+    assert.equal(JSON.parse(duplicate.stdout).message_id, 'm1')
+    assert.equal(JSON.parse(duplicate.stdout).root_id, 'r1')
+  })
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].idempotency_key, 'x2')
+  assert.equal(requests[1].idempotency_key, 'x2')
+  assert.notEqual(requests[0].body, requests[1].body)
+})
+
+test('manual ack forwards the lease token and never retries without it', async () => {
+  const bodies = []
+  await withMockBroker((req, res) => {
+    if (req.url !== '/v1/ack') return json(res, { error: { code: 'not_found', message: 'no route' } }, 404)
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => {
+      bodies.push(JSON.parse(raw))
+      json(res, { error: { code: 'lease_mismatch', message: 'x1' } }, 409)
+    })
+  }, async (brokerUrl) => {
+    const out = await runCli(['ack', 'm1', 'completed', '--lease-token', 'x2'], brokerUrl)
+    assert.equal(out.status, 2)
+    assert.match(out.stderr, /x1/)
+  })
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0].message_id, 'm1')
+  assert.equal(bodies[0].outcome, 'completed')
+  assert.equal(bodies[0].lease_token, 'x2')
+})
+
+test('ask keeps received replies distinct from failed settlement in text and JSON', async () => {
+  let request
+  await withMockBroker((req, res) => {
+    if (req.url === '/v1/messages') {
+      let raw = ''
+      req.on('data', (chunk) => { raw += chunk })
+      req.on('end', () => {
+        request = JSON.parse(raw)
+        json(res, { message_id: 'm1', root_id: request.root_id, target_online: true, will_wake: false })
+      })
+      return
+    }
+    if (req.url === '/v1/pull') {
+      return json(res, { messages: [{
+        message_id: 'm2', root_id: request.root_id, origin: 'peer', target: 'cli-test',
+        kind: 'reply', body: 'x2', lease_token: 'x2', lease_until: Date.now() / 1000 + 60,
+      }] })
+    }
+    if (req.url === '/v1/ack') return json(res, { error: { code: 'lease_mismatch', message: 'x1' } }, 409)
+    return json(res, { error: { code: 'not_found', message: 'x1' } }, 404)
+  }, async (brokerUrl) => {
+    const text = await runCli(['ask', 'peer', 'x1', '--ttl-wait', '2'], brokerUrl, false)
+    assert.equal(text.status, 0, text.stderr)
+    assert.match(text.stdout, /x2/)
+    assert.match(text.stderr, /已收到，确认未成功/)
+    assert.doesNotMatch(text.stderr, /超时/)
+
+    const jsonResult = await runCli(['ask', 'peer', 'x1', '--ttl-wait', '2'], brokerUrl)
+    assert.equal(jsonResult.status, 0, jsonResult.stderr)
+    const result = JSON.parse(jsonResult.stdout)
+    assert.equal(result.ok, true)
+    assert.equal(result.settled, false)
+    assert.equal(result.settle_error.category, 'http')
+    assert.equal(result.settle_error.status, 409)
+    assert.notEqual(result.reason, 'timeout')
+  })
+})
+
 test('the default retention sent is days, not the old one hour', async () => {
   let ttl = 0
   await withMockBroker((req, res) => {
@@ -215,4 +305,52 @@ test('a bare `relay v2 recent` speaks as its deployment config, no flags needed'
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('health emits the unified realtime snapshot without message bodies or credentials', async () => {
+  const calls = []
+  await withMockBroker((req, res) => {
+    calls.push(req.url)
+    if (req.url === '/healthz') {
+      return json(res, {
+        ok: true,
+        protocol_version: 3,
+        broker: 'relay',
+        version: 'x1',
+        agents: ['cli-test', 'peer'],
+        presence: {
+          'cli-test': { online: true, last_pull_at: 1700000000 },
+          peer: { online: false, last_pull_at: null },
+        },
+        queues: {
+          'cli-test': { queued: 1, leased: 2, failed: 0, expired: 0 },
+          peer: { queued: 3, leased: 0, failed: 1, expired: 2 },
+        },
+      })
+    }
+    if (req.url === '/v1/recent') {
+      return json(res, {
+        messages: [{
+          origin: 'cli-test', target: 'peer', kind: 'request', status: 'completed',
+          created_at: 1700000000, body: 'x1', context: 'x2', session_ref: 'x2',
+        }],
+      })
+    }
+    return json(res, { error: { code: 'not_found', message: 'x1' } }, 404)
+  }, async (brokerUrl) => {
+    const out = await runCli(['health'], brokerUrl)
+    assert.equal(out.status, 0, out.stderr)
+    const snapshot = JSON.parse(out.stdout)
+    assert.equal(snapshot.ok, true)
+    assert.deepEqual(snapshot.online, { 'cli-test': true, peer: false })
+    assert.deepEqual(snapshot.queue.peer, { queued: 3, leased: 0, failed: 1, expired: 2 })
+    assert.deepEqual(snapshot.recent, [{
+      direction: 'out', peer: 'peer', kind: 'request', status: 'completed',
+      timestamp: '2023-11-14T22:13:20.000Z',
+    }])
+    assert.equal(snapshot.lastError, null)
+    assert.match(snapshot.refreshedAt, /^20\d\d-/)
+    assert.doesNotMatch(JSON.stringify(snapshot), /x1|x2|body|context|session_ref/)
+  })
+  assert.deepEqual(calls.sort(), ['/healthz', '/v1/recent'])
 })

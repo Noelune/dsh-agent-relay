@@ -1,9 +1,15 @@
 {
   "name": "dsh-agent-relay",
   "version": "0.8.1",
-  "description": "Multi-agent collaboration relay for DeepSeek Harness — send and receive messages between local agents (dsh, Codex, Claude, Hermes, OpenClaw, …) through a small loopback-first broker with HMAC auth. Ships the broker, the dsh plugin, a CLI client and a Python client. · DSH 多 Agent 协作中继：本地 Agent 之间经轻量 broker 安全互发消息。",
+  "description": "Multi-agent collaboration relay for DeepSeek Harness — send and receive messages between local agents (dsh, Codex, Claude, Hermes, OpenClaw, …) through a small loopback-first broker with HMAC auth. Ships the broker, the dsh plugin, a browser UI at the ./client export, a CLI client and a Python client. · DSH 多 Agent 协作中继：本地 Agent 之间经轻量 broker 安全互发消息。",
   "type": "module",
   "main": "lib/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs test/client-ui.test.mjs test/client-v2-python.test.mjs test/client-v2.test.mjs test/codex-backend.test.mjs test/config.test.mjs test/credentials.test.mjs test/doctor.test.mjs test/enable-wake.test.mjs test/f-entrypoint-adversarial.test.mjs test/f-legacy-compat.test.mjs test/f-publish-smoke.test.mjs test/inbox-worker.test.mjs test/manage-broker.test.mjs test/mcp-relay.test.mjs test/memory-bridge.test.mjs test/migrate-v2.test.mjs test/plugin-harness.test.mjs test/presence-and-wakeup.test.mjs test/protocol-v2-python.test.mjs test/protocol-v2.test.mjs test/relay-agent.test.mjs test/relay-config.test.mjs test/relay-plugin-core.test.mjs test/reply-roundtrip.test.mjs test/setup-tools.test.mjs test/status-panel.test.mjs test/store-v2-sqlite.test.mjs test/v2-advanced.test.mjs test/v2-agent-secrets.test.mjs test/v2-auth.test.mjs test/v2-hardening.test.mjs test/v2-lifecycle.test.mjs test/v2-messages.test.mjs test/v3-compat.test.mjs test/workspace-lease.test.mjs test/workspace.test.mjs"
+  },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client-ui.js",
@@ -12,11 +18,28 @@
     "./mcp": "./mcp/relay-mcp.mjs",
     "./doctor": "./setup/doctor.mjs"
   },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
   "files": [
     "lib",
     "broker",
     "setup",
-    "adapters",
+    "adapters/backends",
+    "adapters/cli",
+    "adapters/hermes/deployed-adapter.json",
+    "adapters/hermes/relay_client_v2.py",
+    "adapters/openclaw",
+    "adapters/relay-agent.mjs",
     "mcp",
     "docs",
     "cordis.patch.yml",

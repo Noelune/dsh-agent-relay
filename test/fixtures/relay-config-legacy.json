@@ -1,0 +1,7 @@
+{
+  "endpoint": "http://127.0.0.1:19121",
+  "agent": "x1",
+  "secret_ref": "x1",
+  "vault_module": "x2",
+  "key_id": "x1"
+}
