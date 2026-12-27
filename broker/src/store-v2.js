@@ -21,6 +21,8 @@ import { mkdirSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+import { PRESENCE_STALE_SECONDS } from './protocol.js'
+import { ensureV2Schema, V2_MESSAGE_COLUMNS_SQL } from './schema.js'
 
 const require = createRequire(import.meta.url)
 // Loaded defensively so that an old Node reports *why* it failed instead of a
@@ -42,57 +44,52 @@ const STATUS = {
 }
 const RETENTION_SECONDS = 30 * 86400
 const RECENT_WINDOW_SECONDS = 7 * 86400
+const MAX_PRESENCE_ENTRIES = 1024
+const QUEUE_STATS_TTL_MS = 1000
 
-const COLUMNS = `message_id, root_id, parent_id, origin, target, kind, body, session_ref,
-  execution_mode, allow_shared_write, context, topic, idempotency_key, status, attempts,
-  lease_until, lease_token, last_error, created_at, expires_at, completed_at, notified_at`
+const COLUMNS = V2_MESSAGE_COLUMNS_SQL
 
-// `idx_v2_claim` is (target, status, created_at) on purpose: two equality
-// prefixes and then the index order *is* the delivery order, so a pull walks the
-// index and stops once it has `limit` rows. The shape this replaces — a range
-// test on expires_at ahead of created_at — made every claim re-sort all ready
-// rows. `expires_at` stays a residual filter because `cleanup()` has already
-// moved past-due rows to `expired`.
-const SCHEMA = `
-  CREATE TABLE IF NOT EXISTS relay_v2_messages (
-    message_id TEXT PRIMARY KEY,
-    root_id TEXT NOT NULL,
-    parent_id TEXT,
-    origin TEXT NOT NULL,
-    target TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    body TEXT NOT NULL,
-    session_ref TEXT,
-    execution_mode TEXT NOT NULL DEFAULT 'read',
-    context TEXT NOT NULL DEFAULT '',
-    topic TEXT NOT NULL DEFAULT '',
-    idempotency_key TEXT NOT NULL,
-    status TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    lease_until REAL,
-    last_error TEXT,
-    created_at REAL NOT NULL,
-    expires_at REAL NOT NULL,
-    completed_at REAL,
-    notified_at REAL
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_idempotency ON relay_v2_messages(origin, idempotency_key);
-  CREATE INDEX IF NOT EXISTS idx_v2_claim ON relay_v2_messages(target, status, created_at);
-`
+const QUEUE_COUNTS = `SELECT target, status, COUNT(*) AS n, MIN(created_at) AS oldest FROM relay_v2_messages`
 
-export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, maxAttempts = 3 }) {
+export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, maxAttempts = 3, requireLeaseToken = false }) {
   // node:sqlite ships with Node >= 22.13; there is no second storage engine.
   if (typeof DatabaseSync !== 'function') {
     throw new Error('node:sqlite is unavailable — the broker requires Node >= 22.13 (built-in SQLite)')
   }
   const maxAttemptsValue = Math.max(1, Number(maxAttempts))
   const leaseSecondsValue = Math.max(15, Number(leaseSeconds))
+  const requireLeaseTokenValue = requireLeaseToken === true
   // Process-local presence and counters — queue metrics, not message state, so
   // they deliberately stay out of the table. `lastPullAt` backs presence and the
   // on-demand wake gate; a restart only makes it conservative (it re-wakes a
   // recipient rather than assuming someone is polling).
   const lastPullAt = new Map()
   const counters = { messages_created: 0, messages_duplicate: 0, pulls: 0, acks_completed: 0, acks_retry: 0 }
+  let failureRevision = 0
+  let queueSnapshot
+
+  function prunePresence(now) {
+    const cutoff = Number(now) - PRESENCE_STALE_SECONDS
+    for (const [target, seenAt] of lastPullAt) {
+      if (seenAt <= cutoff) lastPullAt.delete(target)
+    }
+  }
+
+  function notePull(target, now) {
+    prunePresence(now)
+    if (!lastPullAt.has(target) && lastPullAt.size >= MAX_PRESENCE_ENTRIES) {
+      let oldestTarget
+      let oldestSeenAt = Infinity
+      for (const [candidate, seenAt] of lastPullAt) {
+        if (seenAt < oldestSeenAt) {
+          oldestTarget = candidate
+          oldestSeenAt = seenAt
+        }
+      }
+      if (oldestTarget !== undefined) lastPullAt.delete(oldestTarget)
+    }
+    lastPullAt.set(target, now)
+  }
 
   if (persist) mkdirSync(dataDir, { recursive: true })
   const db = new DatabaseSync(persist ? join(dataDir, 'relay-v2.db') : ':memory:')
@@ -101,17 +98,7 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
   // local circle ever builds (one fsync per commit is ~2 ms, and the pull path
   // batches its claims into a single commit — see `tx`).
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=2000;')
-  db.exec(SCHEMA)
-  // lease_token / allow_shared_write came with the v3 protocol: add them to
-  // databases created before it existed (a no-op on the current schema).
-  const known = new Set(db.prepare('PRAGMA table_info(relay_v2_messages)').all().map((row) => String(row.name)))
-  if (!known.has('allow_shared_write')) db.exec('ALTER TABLE relay_v2_messages ADD COLUMN allow_shared_write INTEGER NOT NULL DEFAULT 0')
-  if (!known.has('lease_token')) db.exec('ALTER TABLE relay_v2_messages ADD COLUMN lease_token TEXT')
-  // ...and retire the pre-rewrite index shape once (SCHEMA already created the
-  // replacement above, so this is safe on every start).
-  if (new Set(db.prepare('PRAGMA index_list(relay_v2_messages)').all().map((row) => String(row.name))).has('idx_v2_ready')) {
-    db.exec('DROP INDEX idx_v2_ready')
-  }
+  ensureV2Schema(db)
 
   // Prepared once: the pull/ack path runs these per request.
   const stmt = {
@@ -119,9 +106,11 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
     byIdem: db.prepare('SELECT message_id FROM relay_v2_messages WHERE origin=? AND idempotency_key=?'),
     insert: db.prepare(`INSERT INTO relay_v2_messages(${COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
     // Claim one ready message and hand it back, in a single statement. The
-    // token is a fresh delivery credential (v3): acks and renewals must present
-    // it while the lease is active, so a stale or duplicate ack can never
-    // mutate the row. `idx_v2_claim` walks the selection in delivery order.
+    // token is a fresh delivery credential (v3): tokened acks and renewals must
+    // match it while the lease is active. Tokenless acks remain enabled for
+    // legacy clients by default; strict mode rejects missing tokens, and
+    // conditional updates still reject stale transitions.
+    // `idx_v2_claim` walks the selection in delivery order.
     claim: db.prepare(`
       UPDATE relay_v2_messages
          SET status='leased', attempts=attempts+1, lease_until=?, lease_token=?
@@ -142,22 +131,32 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
          SET status='failed', lease_until=NULL, lease_token=NULL,
              completed_at=COALESCE(completed_at, ?),
              last_error=COALESCE(last_error, 'attempts exhausted without acknowledgement')
-       WHERE status IN ('queued', 'leased') AND attempts >= ?`),
+       WHERE status IN ('queued', 'leased') AND attempts >= ? AND attempts > 0`),
     purge: db.prepare(`
       DELETE FROM relay_v2_messages
        WHERE status IN ('completed', 'expired', 'failed') AND COALESCE(completed_at, created_at) < ?`),
     complete: db.prepare(`
       UPDATE relay_v2_messages SET status='completed', lease_until=NULL, lease_token=NULL,
              completed_at=?, last_error=NULL
-       WHERE message_id=?`),
+       WHERE message_id=? AND target=? AND status='leased'
+         AND lease_until IS NOT NULL AND lease_until>=?
+         AND (?='' OR lease_token=?)`),
     retryQueue: db.prepare(`
       UPDATE relay_v2_messages SET status='queued', lease_until=NULL, lease_token=NULL, last_error=?
-       WHERE message_id=?`),
+       WHERE message_id=? AND target=? AND status='leased'
+         AND lease_until IS NOT NULL AND lease_until>=?
+         AND (?='' OR lease_token=?)`),
     retryFail: db.prepare(`
       UPDATE relay_v2_messages SET status='failed', lease_until=NULL, lease_token=NULL,
              completed_at=?, last_error=?
-       WHERE message_id=?`),
-    renew: db.prepare('UPDATE relay_v2_messages SET lease_until=? WHERE message_id=?'),
+       WHERE message_id=? AND target=? AND status='leased'
+         AND lease_until IS NOT NULL AND lease_until>=?
+         AND (?='' OR lease_token=?)`),
+    renew: db.prepare(`
+      UPDATE relay_v2_messages SET lease_until=?
+       WHERE message_id=? AND target=? AND status='leased'
+         AND lease_until IS NOT NULL AND lease_until>=?
+         AND lease_token=?`),
     requeue: db.prepare(`
       UPDATE relay_v2_messages
          SET status='queued', attempts=0, lease_until=NULL, lease_token=NULL, notified_at=NULL,
@@ -180,7 +179,8 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
       SELECT ${COLUMNS} FROM relay_v2_messages
        WHERE target=? AND status IN ('queued', 'leased', 'failed', 'expired') AND created_at >= ?
        ORDER BY created_at DESC, message_id DESC LIMIT ?`),
-    counts: db.prepare('SELECT target, status, COUNT(*) AS n, MIN(created_at) AS oldest FROM relay_v2_messages GROUP BY target, status'),
+    counts: db.prepare(`${QUEUE_COUNTS} GROUP BY target, status`),
+    countsFor: db.prepare(`${QUEUE_COUNTS} WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target, status`),
   }
 
   // -- rows in, records out ----------------------------------------------
@@ -241,6 +241,8 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
    * pull of 8 messages would cost 9 commits instead of 1.
    */
   function tx(body) {
+    const countersBefore = { ...counters }
+    const revisionBefore = failureRevision
     db.exec('BEGIN IMMEDIATE')
     try {
       const out = body()
@@ -248,6 +250,8 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
       return out
     } catch (err) {
       try { db.exec('ROLLBACK') } catch { /* already unwound */ }
+      Object.assign(counters, countersBefore)
+      failureRevision = revisionBefore
       throw err
     }
   }
@@ -259,10 +263,11 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
    * idempotency entry, so the unique index cannot grow without bound.
    */
   function sweep(now) {
-    stmt.expire.run(now)
+    const expired = stmt.expire.run(now).changes
     stmt.reclaim.run(now)
-    stmt.exhaust.run(now, maxAttemptsValue)
+    const exhausted = stmt.exhaust.run(now, maxAttemptsValue).changes
     stmt.purge.run(now - RETENTION_SECONDS)
+    if (expired || exhausted) failureRevision += 1
   }
 
   function cleanup(now) {
@@ -294,7 +299,7 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
   }
 
   function pull(target, now, { limit = 8, leaseSeconds: requestedLease, matchRootId = '' } = {}) {
-    lastPullAt.set(target, now)
+    notePull(target, now)
     counters.pulls += 1
     const leaseUntil = now + (requestedLease ?? leaseSecondsValue)
     // A targeted claim lets a caller wait for one specific conversation (the
@@ -315,29 +320,36 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
   }
 
   function ack(messageId, target, outcome, error, now, leaseToken = '') {
+    const suppliedLeaseToken = String(leaseToken ?? '')
     const m = get(messageId)
     if (!m || m.target !== target) {
       const err = new Error('message is not assigned to this agent')
       err.code = 'forbidden'
       throw err
     }
-    if (leaseToken) {
-      // v3 strict path: the token from the pull must match and the lease must
-      // still be active — one delivery credential, one state transition.
-      if (m.status !== STATUS.LEASED || m.lease_token !== leaseToken || m.lease_until == null || m.lease_until < now) {
+    if (!suppliedLeaseToken && requireLeaseTokenValue) {
+      const err = new Error('lease_token is required')
+      err.code = 'lease_mismatch'
+      throw err
+    }
+    if (m.status !== STATUS.LEASED) {
+      const err = new Error(suppliedLeaseToken ? 'lease is no longer active' : 'message is not currently leased')
+      err.code = suppliedLeaseToken ? 'lease_mismatch' : 'bad_request'
+      throw err
+    }
+    if (m.lease_until == null || m.lease_until < now || (suppliedLeaseToken && m.lease_token !== suppliedLeaseToken)) {
+      const err = new Error('lease is no longer active')
+      err.code = 'lease_mismatch'
+      throw err
+    }
+    let changes
+    if (outcome === 'completed') {
+      changes = stmt.complete.run(now, m.message_id, target, now, suppliedLeaseToken, suppliedLeaseToken).changes
+      if (changes !== 1) {
         const err = new Error('lease is no longer active')
         err.code = 'lease_mismatch'
         throw err
       }
-    } else if (m.status !== STATUS.LEASED) {
-      // v2 path (no token): a late or duplicated ack must not resurrect a
-      // terminal message (e.g. completed → retry after a mid-flight ack).
-      const err = new Error('message is not currently leased')
-      err.code = 'bad_request'
-      throw err
-    }
-    if (outcome === 'completed') {
-      stmt.complete.run(now, m.message_id)
       counters.acks_completed += 1
       return
     }
@@ -346,19 +358,27 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
       err.code = 'bad_request'
       throw err
     }
-    counters.acks_retry += 1
-    if (m.attempts >= maxAttemptsValue) {
-      stmt.retryFail.run(now, String(error || 'retry exhausted').slice(0, 300), m.message_id)
+    const exhausted = m.attempts >= maxAttemptsValue
+    if (exhausted) {
+      changes = stmt.retryFail.run(now, String(error || 'retry exhausted').slice(0, 300), m.message_id, target, now, suppliedLeaseToken, suppliedLeaseToken).changes
     } else {
-      stmt.retryQueue.run(error ? String(error).slice(0, 300) : null, m.message_id)
+      changes = stmt.retryQueue.run(error ? String(error).slice(0, 300) : null, m.message_id, target, now, suppliedLeaseToken, suppliedLeaseToken).changes
     }
+    if (changes !== 1) {
+      const err = new Error('lease is no longer active')
+      err.code = 'lease_mismatch'
+      throw err
+    }
+    if (exhausted) failureRevision += 1
+    counters.acks_retry += 1
   }
 
   /** Extend the delivery lease of a leased message (v3). Returns the new lease_until. */
   function renewLease(messageId, target, leaseToken, now, seconds) {
+    const suppliedLeaseToken = String(leaseToken ?? '')
     const m = get(messageId)
-    const active = m && m.target === target && Boolean(leaseToken)
-      && m.status === STATUS.LEASED && m.lease_token === leaseToken
+    const active = m && m.target === target && Boolean(suppliedLeaseToken)
+      && m.status === STATUS.LEASED && m.lease_token === suppliedLeaseToken
       && m.lease_until != null && m.lease_until >= now
     if (!active) {
       const err = new Error('lease is no longer active')
@@ -366,7 +386,12 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
       throw err
     }
     const leaseUntil = now + Math.max(15, Math.min(Math.floor(Number(seconds) || leaseSecondsValue), 3600))
-    stmt.renew.run(leaseUntil, m.message_id)
+    const changes = stmt.renew.run(leaseUntil, m.message_id, target, now, suppliedLeaseToken).changes
+    if (changes !== 1) {
+      const err = new Error('lease is no longer active')
+      err.code = 'lease_mismatch'
+      throw err
+    }
     return leaseUntil
   }
 
@@ -433,11 +458,40 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
     return stmt.notify.run(now, String(messageId)).changes > 0
   }
 
+  /**
+   * Persist an undelivered notice and mark its source in one transaction.
+   * `create` is idempotent on the notice key, so a notice inserted before a
+   * broker restart is confirmed rather than duplicated before the source is
+   * marked. The caller may wake the sender only when `shouldWake` is true.
+   */
+  function createAndMarkNotified(messageId, notice, idempotencyKey, now) {
+    return tx(() => {
+      const storedNotice = storeApi.create(notice, idempotencyKey)
+      if (!storeApi.markNotified(messageId, now)) {
+        const source = storeApi.get(messageId)
+        if (source?.notified_at != null && storedNotice.created === false) {
+          return { ...storedNotice, shouldWake: false }
+        }
+        const err = new Error('failed to mark undelivered notice source')
+        err.code = 'notification_mark_failed'
+        throw err
+      }
+      return { ...storedNotice, shouldWake: true }
+    })
+  }
+
   /** Per-agent queue counts (for /healthz, matching the self-use broker). */
   function queueStats(agentNames) {
-    const grouped = stmt.counts.all()
+    const names = agentNames == null ? null : [...new Set(agentNames)]
+    const key = JSON.stringify(names)
+    const now = performance.now()
+    if (queueSnapshot?.key !== key || now >= queueSnapshot.expiresAt) {
+      const rows = names === null ? stmt.counts.all() : stmt.countsFor.all(key)
+      queueSnapshot = { key, rows, expiresAt: now + QUEUE_STATS_TTL_MS }
+    }
+    const grouped = queueSnapshot.rows
     const out = {}
-    for (const name of agentNames ?? new Set(grouped.map((row) => row.target))) {
+    for (const name of names ?? new Set(grouped.map((row) => row.target))) {
       out[name] = { queued: 0, leased: 0, completed: 0, failed: 0, expired: 0, oldest_queued_at: null }
     }
     for (const row of grouped) {
@@ -471,10 +525,15 @@ export function createV2Store({ dataDir, persist = true, leaseSeconds = 600, max
   // expired a little late.
   cleanup(Date.now() / 1000)
 
-  return {
+  const storeApi = {
     create, get, pull, ack, renewLease, requeue, cancel, statusFor, recentFor, queryMessages,
-    getFailedToNotify, markNotified, stuckFor, queueStats, cleanup, close,
-    get lastPullAt() { return Object.fromEntries(lastPullAt) },
+    getFailedToNotify, markNotified, createAndMarkNotified, stuckFor, queueStats, cleanup, close,
+    get failureRevision() { return failureRevision },
+    get lastPullAt() {
+      prunePresence(Date.now() / 1000)
+      return Object.fromEntries(lastPullAt)
+    },
     get counters() { return { ...counters } },
   }
+  return storeApi
 }
