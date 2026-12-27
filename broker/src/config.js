@@ -3,12 +3,28 @@
  *
  * Supports the subset used by this project's config files: nested mappings,
  * `key: value` scalars, inline arrays, `#` comments and quoted strings.
- * Everything else is rejected loudly — a typo must never silently become a
- * different setting.
+ * Unsupported YAML syntax is rejected instead of being silently reinterpreted.
  */
 import { readFileSync, existsSync } from 'node:fs'
 
 export const MAX_LEASE_SECONDS = 86_400
+
+function stripComment(line) {
+  let quote = null
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index]
+    if (quote) {
+      if (quote === '"' && char === '\\') index++
+      else if (quote === "'" && char === "'" && line[index + 1] === "'") index++
+      else if (char === quote) quote = null
+    } else if (char === '#') {
+      return line.slice(0, index)
+    } else if (char === '"' || char === "'") {
+      if (index === 0 || /[\s:=,\[]/.test(line[index - 1])) quote = char
+    }
+  }
+  return line
+}
 
 /**
  * @param {string} path - path to a YAML-subset file.
@@ -20,9 +36,8 @@ export function loadConfig(path) {
   const root = {}
   const stack = [{ indent: -1, value: root }]
   for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]
-    const line = raw.replace(/#.*$/, '').trimEnd()
-    if (!line.trim() || line.trim().startsWith('#')) continue
+    const line = stripComment(lines[i]).trimEnd()
+    if (!line) continue
     const indent = line.length - line.trimStart().length
     const m = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line.trim())
     if (!m) throw new Error(`config parse error at line ${i + 1}: expected "key: value"`)
@@ -37,54 +52,68 @@ export function loadConfig(path) {
       parent[key] = child
       stack.push({ indent, value: child })
     } else {
-      parent[key] = parseScalar(rawValue)
+      parent[key] = parseScalar(key, rawValue)
     }
   }
   return root
 }
 
-function parseScalar(raw) {
+function parseScalar(key, raw) {
   const value = raw.trim()
+  if (key === 'wake_argv' || (value.startsWith('[') && value.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(value)
+      if (key === 'wake_argv' || parsed.every((item) => typeof item === 'string')) return parsed
+    } catch {
+      if (key === 'wake_argv') throw new Error('invalid wake_argv: expected an inline JSON array of strings')
+    }
+    const inner = value.slice(1, -1).trim()
+    return inner.split(',').map((item) => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+  }
   if (value === 'true') return true
   if (value === 'false') return false
   if (/^-?\d+$/.test(value)) return Number(value)
   if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
     return value.slice(1, -1)
   }
-  if (value.startsWith('[') && value.endsWith(']')) {
-    const inner = value.slice(1, -1).trim()
-    if (!inner) return []
-    return inner.split(',').map((item) => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
-  }
   return value
 }
 
 /**
- * Merge loaded config over defaults; validates required fields.
+ * Normalize loaded config, apply defaults, and validate supported fields.
  */
-export function normalizeConfig(loaded) {
+export function normalizeConfig(loaded, options = {}) {
   const b = loaded.broker ?? {}
   const s = loaded.security ?? {}
+  const onWarning = typeof options?.onWarning === 'function' ? options.onWarning : console.warn
   const secret = String(b.secret ?? '')
   if (!secret || secret === 'CHANGE_ME_RUN_SETUP_INIT') {
     throw new Error('broker.secret is not set — run "node setup/setup.js init" to generate a config.yaml')
   }
+  if (s.admin_agents !== undefined && !Array.isArray(s.admin_agents)) {
+    throw new Error('invalid security.admin_agents: expected an inline array')
+  }
+  const { healthzDetail = 'local' } = b
+  if (!['local', 'full', 'minimal'].includes(healthzDetail)) {
+    throw new Error('invalid broker.healthzDetail: expected local, full or minimal')
+  }
   const config = {
     host: String(b.host ?? '127.0.0.1'),
     port: Number(b.port ?? 19121),
+    healthzDetail,
     secret,
     messageTtlDays: Number(b.messageTtlDays ?? 7),
     persist: booleanConfig(b.persist, true, 'broker.persist'),
-    // Only one storage engine since 2026-09-19; `storage` is accepted so an old
-    // config keeps loading, and anything but sqlite is a loud error rather than a
-    // silent fallback to a second persistence code path.
+    // Only sqlite is supported. Keep the storage key so older configs continue
+    // to load, but reject other values instead of silently choosing a fallback.
     storage: String(b.storage ?? 'sqlite').toLowerCase(),
     dataDir: String(b.dataDir ?? './data'),
     leaseSeconds: Number(b.leaseSeconds ?? 600),
+    requireLeaseToken: booleanConfig(b.requireLeaseToken, false, 'broker.requireLeaseToken'),
     maxAttempts: Number(b.maxAttempts ?? 3),
     notifyFailedToSender: booleanConfig(b.notifyFailedToSender, true, 'broker.notifyFailedToSender'),
-    adminAgents: new Set(s.admin_agents === undefined ? [] : (Array.isArray(s.admin_agents) ? s.admin_agents : []).map((item) => String(item).trim().toLowerCase()).filter(Boolean)),
-    agents: normalizeAgents(loaded.agents, secret),
+    adminAgents: new Set((s.admin_agents ?? []).map((item) => String(item).trim().toLowerCase()).filter(Boolean)),
+    agents: normalizeAgents(loaded.agents, secret, onWarning),
   }
   if (b.tls !== undefined) {
     throw new Error('broker.tls is not supported — terminate TLS at a trusted reverse proxy')
@@ -93,12 +122,10 @@ export function normalizeConfig(loaded) {
     throw new Error(`invalid broker.port: ${config.port}`)
   }
   validateInteger(config.messageTtlDays, 0, 'broker.messageTtlDays')
-  validateInteger(config.leaseSeconds, 1, 'broker.leaseSeconds', MAX_LEASE_SECONDS)
-  validateInteger(config.maxAttempts, 0, 'broker.maxAttempts')
-  // `broker.rateLimit*` and `security.lock*` are deliberately not implemented:
-  // they were v1 (`auth.js`) features, and the v1 generation is gone. An old
-  // config file keeps loading with those keys ignored — the alternative was a
-  // SECURITY.md that credits a lockout which never ran.
+  validateInteger(config.leaseSeconds, 15, 'broker.leaseSeconds', MAX_LEASE_SECONDS)
+  validateInteger(config.maxAttempts, 1, 'broker.maxAttempts')
+  // Legacy `broker.rateLimit*` and `security.lock*` keys remain non-fatal so
+  // existing config files continue to load without implying those controls run.
   if (config.storage !== 'sqlite') {
     throw new Error(`invalid broker.storage: ${config.storage} — only sqlite is supported since 0.7.0 (the jsonl fallback was removed)`)
   }
@@ -112,7 +139,51 @@ function booleanConfig(value, fallback, name) {
 }
 
 function validateInteger(value, minimum, name, maximum = Number.MAX_SAFE_INTEGER) {
-  if (!Number.isInteger(value) || value < minimum || value > maximum) throw new Error(`invalid ${name}: ${value}`)
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    throw new Error(`invalid ${name}: expected an integer between ${minimum} and ${maximum}`)
+  }
+}
+
+function normalizeWakeArgv(value, name) {
+  if (value === undefined) return null
+  const argv = Array.isArray(value) ? [...value] : []
+  if (!argv.length || argv.some((arg) => typeof arg !== 'string' || arg.includes('\0')) || !argv[0].trim()) {
+    throw new Error(`invalid agents.${name}.wake_argv: expected a JSON array of NUL-free strings starting with an executable`)
+  }
+  return argv
+}
+
+function isSimpleWakeCommand(command) {
+  let quote = null
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]
+    if (char === '\\' && quote !== "'") {
+      index++
+      if (index === command.length) return false
+    } else if (quote) {
+      if (quote === '"' && (char === '$' || char === '`')) return false
+      if (char === quote) quote = null
+    } else if (char === '"' || char === "'") {
+      quote = char
+    } else if (/[;&|<>`$()]/.test(char)) {
+      return false
+    }
+  }
+  return quote === null
+}
+
+function normalizeWakeCommand(value, name) {
+  if (value === undefined || value === null) return null
+  const field = `invalid agents.${name}.wake_command`
+  const migration = 'migrate to wake_argv (inline JSON array)'
+  if (typeof value !== 'string') throw new Error(`${field}: expected a string; ${migration}`)
+  const command = value.trim()
+  if (!command) throw new Error(`${field}: must not be empty; ${migration}`)
+  if (command.length > 2000) throw new Error(`${field}: too long; ${migration}`)
+  if (/[\0\r\n]/.test(value) || !isSimpleWakeCommand(command)) {
+    throw new Error(`${field}: unsupported shell syntax or invalid quoting; ${migration}`)
+  }
+  return command
 }
 
 /**
@@ -121,10 +192,14 @@ function validateInteger(value, minimum, name, maximum = Number.MAX_SAFE_INTEGER
  * the agent's single secret (or the shared broker secret), which is exactly
  * what v2 clients sign with — so one config serves both protocol generations.
  */
-function normalizeAgents(loaded, sharedSecret) {
-  const out = {}
+function normalizeAgents(loaded, sharedSecret, onWarning) {
+  const out = new Map()
   const ownAuth = new Map() // name -> carries its own signing credential
-  for (const [name, cfg] of Object.entries(loaded ?? {})) {
+  let sawMixedCase = false
+  for (const [rawName, cfg] of Object.entries(loaded ?? {})) {
+    const name = rawName.trim().toLowerCase()
+    if (out.has(name)) throw new Error('invalid agents: duplicate agent name (names are case-insensitive)')
+    if (rawName !== rawName.toLowerCase()) sawMixedCase = true
     const targets = cfg?.allowed_targets
     if (targets !== undefined && targets !== null && !Array.isArray(targets)) {
       throw new Error(`invalid agents.${name}.allowed_targets: expected an inline array`)
@@ -160,34 +235,30 @@ function normalizeAgents(loaded, sharedSecret) {
       }
       if (!Object.keys(keys).length) throw new Error(`invalid agents.${name}.keys: must not be empty`)
     }
-    // Targeted push delivery: when a message lands for an agent that nobody is
-    // polling, the broker runs this command once (headless worker shape). This
-    // is what removes the "the recipient must be running a poller" precondition.
-    let wakeCommand = null
-    if (cfg?.wake_command !== undefined && cfg?.wake_command !== null) {
-      wakeCommand = String(cfg.wake_command).trim()
-      if (!wakeCommand) throw new Error(`invalid agents.${name}.wake_command: must not be empty`)
-      if (wakeCommand.length > 2000) throw new Error(`invalid agents.${name}.wake_command: too long`)
-    }
-    // Targets are normalized to lowercase — v2 lowercases agent names and
-    // targets on the wire, so config lists must match (self-use _string_list
-    // also lowercases).
+    // Normalize targeted-wake settings while retaining the legacy command field
+    // so existing configurations remain loadable during the argv migration.
+    const wakeArgv = normalizeWakeArgv(cfg?.wake_argv, name)
+    const wakeCommand = normalizeWakeCommand(cfg?.wake_command, name)
+    // Normalize target names to lowercase because the wire routes normalize
+    // agent and target names before ACL checks.
     const lowerList = (items) => (Array.isArray(items) ? items.map((item) => String(item).trim().toLowerCase()) : null)
     const legacy = lowerList(targets)
-    out[name] = {
+    out.set(name, {
       secret,
       keys: keys ?? { legacy: { secret: secret ?? sharedSecret, notAfter: null } },
       allowedTargets: legacy,
       allowedReadTargets: Array.isArray(read) ? lowerList(read) : legacy,
       allowedContinueTargets: Array.isArray(cont) ? lowerList(cont) : legacy,
       allowedWriteTargets: Array.isArray(write) ? lowerList(write) : [],
+      wakeArgv,
       wakeCommand,
-    }
+    })
     ownAuth.set(name, secret !== null || hasOwnKeys)
   }
   const isolated = [...ownAuth.values()].some(Boolean)
   if (isolated && [...ownAuth.values()].some((has) => !has)) {
     throw new Error('invalid agents: per-agent authentication requires a secret for every configured agent')
   }
-  return out
+  if (sawMixedCase) onWarning('[relay-broker] mixed-case agent names are normalized to lowercase; migrate agent keys to lowercase')
+  return Object.fromEntries(out)
 }
