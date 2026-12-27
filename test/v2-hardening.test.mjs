@@ -7,10 +7,13 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { request as httpRequest } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createBrokerServer } from '../broker/src/server.js'
+import { MAX_BODY_BYTES, readBody } from '../broker/src/http-utils.js'
 import { createV2Store } from '../broker/src/store-v2.js'
 import { canonicalBody, makeSignature, SIGNATURE_HEADERS } from '../broker/src/protocol.js'
 
@@ -39,6 +42,22 @@ async function post(agent, path, payload) {
     method: 'POST',
     headers: v2Headers(agent, 'POST', path, payload),
     body: canonicalBody(payload),
+  })
+}
+
+function rawPost(headers, chunks = []) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      hostname: '127.0.0.1', port, path: '/v1/pull', method: 'POST', headers,
+    }, (res) => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { body += chunk })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    req.on('error', reject)
+    for (const chunk of chunks) req.write(chunk)
+    req.end()
   })
 }
 
@@ -154,4 +173,55 @@ test('sqlite lifecycle transitions persist across store restarts', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('declared request bodies over 1 MiB are rejected before reading the body', async () => {
+  const response = await rawPost({
+    'content-type': 'application/json',
+    'content-length': String(MAX_BODY_BYTES + 1),
+  })
+  assert.equal(response.status, 413)
+  assert.equal(JSON.parse(response.body).error.code, 'payload_too_large')
+})
+
+test('chunked bodies stop reading once their accumulated size exceeds 1 MiB', async () => {
+  const request = new EventEmitter()
+  request.headers = {}
+  let pauseCount = 0
+  request.pause = () => { pauseCount += 1 }
+  const pending = readBody(request, { timeoutMs: 1000 })
+  request.emit('data', Buffer.alloc(MAX_BODY_BYTES))
+  request.emit('data', Buffer.from('x'))
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.code, 'payload_too_large')
+    assert.equal(error.status, 413)
+    return true
+  })
+  assert.equal(pauseCount, 1)
+  assert.equal(request.listenerCount('error'), 0)
+})
+
+test('slow request bodies time out through an injectable deadline', async () => {
+  const request = new EventEmitter()
+  request.headers = {}
+  let pauseCount = 0
+  request.pause = () => { pauseCount += 1 }
+
+  await assert.rejects(readBody(request, { timeoutMs: 20 }), (error) => {
+    assert.equal(error.code, 'body_timeout')
+    assert.equal(error.status, 408)
+    return true
+  })
+  assert.equal(pauseCount, 1)
+  assert.equal(request.listenerCount('error'), 0)
+})
+
+test('body timeout applies to upload reading, not a legal long-poll wait', async () => {
+  const started = Date.now()
+  const response = await post(MALLORY, '/v1/pull', { agent: MALLORY, limit: 1, wait_seconds: 1 })
+  const data = await response.json()
+  assert.equal(response.status, 200)
+  assert.deepEqual(data.messages, [])
+  assert.ok(Date.now() - started >= 900)
 })
