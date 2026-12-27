@@ -7,7 +7,7 @@
  *
  *   node adapters/relay-agent.mjs \
  *     --agent claude --broker http://127.0.0.1:19121 --secret <hex> \
- *     --backend-cmd "node adapters/backends/claude-backend.mjs" \
+ *     --backend-argv '["node","adapters/backends/claude-backend.mjs"]' \
  *     --cwd D:/workspace/proj
  *
  * Environment:
@@ -29,7 +29,7 @@ function buildArgs(cwd) {
     '--verbose',
     '--output-format', 'stream-json',
     '--include-partial-messages',
-    '--permission-mode', 'plan', // read/plan only: the relay worker grants write via a worktree
+    '--permission-mode', 'plan', // read/plan only: the relay worker isolates write via a worktree or lease
   ]
   const model = process.env.CLAUDE_MODEL
   if (model) args.push('--model', model)
