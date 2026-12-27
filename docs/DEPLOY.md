@@ -75,9 +75,13 @@ for somebody else. Exit code 3 means the peer could not be reached.
 ## 4. Make an offline member reachable
 
 A member is reachable in one of two ways: somebody is polling for it, or the
-broker can start it. The second is what `wake_command` is for — when a message
+broker can start it. The second is what `wake_argv` is for — when a message
 lands for an agent with no recent claim activity, the broker spawns that command
 once; the worker claims, processes, acks and exits when the queue drains.
+
+`wake_argv` is an inline JSON argv array and is preferred when both wake settings
+exist. The legacy `wake_command` string remains loadable during migration, but
+shell operators and expansion are rejected.
 
 ```sh
 node setup/enable-wake.mjs --agent <name>           # dry run: shows what would be written
@@ -90,7 +94,7 @@ is world-readable in the process list), and the broker URL is the address it is
 actually bound to. Members with a claim in the last 90 s are not woken again, so a
 resident poller and an on-demand worker cannot both serve the same message.
 
-**A member whose host app is itself the poller needs no `wake_command`.** The dsh
+**A member whose host app is itself the poller needs no on-demand wake setting.** The dsh
 plugin and the deployed Hermes adapter each hold a long-poll open while their app
 is running, so they are reachable whenever the user has it open and simply queue
 up to `messageTtlDays` while it is closed — which is the intended shape: nothing
@@ -120,9 +124,15 @@ node adapters/cli/relay.mjs v2 status <message_id> --agent beta --secret-env-fil
 started the recipient for you. `v2 ask <target> <body>` does the whole
 send-and-wait-for-the-answer handoff in one call.
 
-Delivery semantics worth knowing while you test: at-least-once, a 600 s lease per
-claim, 3 attempts before `failed`, and a `lease_token` on every claim that acks
-and renewals must present.
+Delivery semantics worth knowing while you test: at-least-once; `completed` ends
+the delivery, `retry` re-queues it until `maxAttempts` is exhausted, and a late or
+duplicated ack cannot resurrect a terminal message. The default compatibility
+mode permits an omitted ack handle; set `broker.requireLeaseToken: true` when ack
+must match the current handle. Lease renewal always uses the current handle.
+
+High-level send/ask commands accept an optional idempotency key. Omit it for a
+new logical send; reuse the same explicit key when retrying one send and expecting
+the original message identity.
 
 ## 6. Container (optional)
 
@@ -147,6 +157,7 @@ authority — copy it and read the comments. The defaults that matter:
 | `broker.maxAttempts` | 3 | claims allowed before a request becomes `failed` |
 | `broker.messageTtlDays` | 7 | how long an unclaimed request is retained |
 | `broker.notifyFailedToSender` | true | an "undelivered" reply goes back to the sender |
+| `broker.healthzDetail` | local | `local` shows topology only on loopback, `full` shows it to every caller, `minimal` returns only liveness metadata |
 | `security.admin_agents` | none | may requeue/cancel any message |
 
 There is no rate limiting or auth-failure lockout to configure — those were v1
