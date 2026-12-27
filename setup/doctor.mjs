@@ -2,10 +2,9 @@
 /**
  * relay doctor — one command that answers "is the circle actually working?".
  *
- * Read-only. It exists because answering that question by hand on 2026-09-19
- * took six separate probes (healthz, the sqlite queue, two config files, the
- * process list); the answer should be one line per check, and every agent should
- * be able to run it unaided.
+ * Read-only. It combines broker health, presence, queue, configuration,
+ * credential, storage, and deployed-adapter checks into one report that every
+ * agent can run unaided.
  *
  *   node setup/doctor.mjs [--json] [--quiet]
  *   --broker <url>        default http://127.0.0.1:19121
@@ -22,6 +21,7 @@ import { homedir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseYamlAgents, parseEnvSecrets, compareSecrets } from './secret-io.mjs'
+import { checkBroker, formatBrokerProbe } from './health-probe.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const BOT_ENV_DEFAULT = 'D:/AI机器人/飞书CodexClaude机器人/.env'
@@ -81,14 +81,9 @@ export async function runDoctor(options = {}) {
   const add = (name, status, detail) => checks.push({ name, status, detail })
 
   // 1. broker liveness + shape
-  let health = null
-  try {
-    const res = await fetch(`${paths.broker}/healthz`, { signal: AbortSignal.timeout(4000) })
-    health = await res.json()
-    add('broker', 'ok', `${paths.broker} · ${health.broker} v${health.version} · 协议 v${health.protocol_version} · ${health.storage}`)
-  } catch (err) {
-    add('broker', 'fail', `${paths.broker} 不可达：${err.message}`)
-  }
+  const brokerProbe = await checkBroker(paths.broker, { timeoutMs: options.healthTimeoutMs })
+  const health = brokerProbe.ok ? brokerProbe.health : null
+  add('broker', brokerProbe.ok ? 'ok' : 'fail', formatBrokerProbe(brokerProbe))
 
   // 2. members: who is actually able to receive
   if (health) {
@@ -125,8 +120,9 @@ export async function runDoctor(options = {}) {
       add('config', 'fail', `broker 配置不存在：${paths.config}`)
     } else {
       yamlAgents = parseYamlAgents(yamlText)
-      // Which members can be started on demand? Scan each agent block for a
-      // `wake_command:` line — text-level because that is how the config lives.
+      // Which members declare a wake entry? Scan each agent block for
+      // `wake_argv:` or legacy `wake_command:`; this stays text-level because
+      // both forms live in the broker config.
       const withWake = []
       let current = null
       for (const line of yamlText.split(/\r?\n/)) {
@@ -136,11 +132,11 @@ export async function runDoctor(options = {}) {
           continue
         }
         if (/^[A-Za-z_][\w-]*:/.test(line)) current = null
-        if (current && /^\s+wake_command:\s*\S/.test(line) && !withWake.includes(current)) withWake.push(current)
+        if (current && /^\s+wake_(?:argv|command):\s*\S/.test(line) && !withWake.includes(current)) withWake.push(current)
       }
       const unreachable = (health.agents ?? []).filter((name) => !presence[name]?.online && !withWake.includes(name))
       if (!withWake.length) {
-        add('on-demand', 'warn', `没有成员配置 wake_command，不在线的成员收不到消息。开一个：node setup/enable-wake.mjs --agent <name>（先看预演，加 --apply 才写入；唤醒会真跑一次该成员的 CLI）`)
+        add('on-demand', 'warn', `没有成员配置 wake_argv/wake_command，不在线的成员收不到消息。开一个：node setup/enable-wake.mjs --agent <name>（先看预演，加 --apply 才写入；唤醒会真跑一次该成员的 CLI）`)
       } else if (unreachable.length) {
         add('on-demand', 'warn', `可被唤醒：${withWake.join(', ')}｜仍无法投递：${unreachable.join(', ')}（补：node setup/enable-wake.mjs --agent ${unreachable[0]}）`)
       } else {
