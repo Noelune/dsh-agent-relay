@@ -10,7 +10,6 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createBrokerServer } from '../broker/src/server.js'
 import { createV2Store } from '../broker/src/store-v2.js'
@@ -27,7 +26,8 @@ const WOKEN = 'pewokenmember'
 const LEGACY_SPECIAL = 'pewakelegacy'
 const ARGV_PRIORITY = 'pewakeargv'
 const UNSAFE_WAKE = 'pewakeunsafe'
-const DATA_DIR = mkdtempSync(join(tmpdir(), 'relay-presence-'))
+// Keep fixture paths independent of the host's (sometimes very long) temp prefix.
+const DATA_DIR = mkdtempSync('relay-presence-')
 let server
 let port
 let v2Store
@@ -517,13 +517,17 @@ test('presence lastPullAt stays bounded and evicts entries older than the stale 
   }
 })
 
-test('global waiter overflow is explicit, counted, and does not block a normal member pull', async () => {
+test('global waiter overflow is explicit, counted, and does not block a normal member pull', async (t) => {
   const heldRequests = []
+  t.after(async () => { server.releaseWaiters(); await Promise.allSettled(heldRequests) })
   for (let index = 0; index < 256; index += 1) {
     const agent = `pwait-cap-${index}`
-    heldRequests.push(post(agent, '/v1/pull', { agent, limit: 1, wait_seconds: 20 }))
+    const pull = post(agent, '/v1/pull', { agent, limit: 1, wait_seconds: 20 })
+    pull.catch(() => {}) // retained below; don't emit an unhandled rejection during setup
+    heldRequests.push(pull)
+    // Check the same 256 concurrent parked pulls without flooding the socket accept queue.
+    if (heldRequests.length % 8 === 0) await waitForHeldAtLeast(heldRequests.length)
   }
-  await waitForHeldAtLeast(256)
 
   const rejected = await post('pwait-cap-overflow', '/v1/pull', {
     agent: 'pwait-cap-overflow', limit: 1, wait_seconds: 20,
@@ -669,7 +673,7 @@ test('a message for an unpolled agent starts its wake_command once', async () =>
     `writeFileSync(${JSON.stringify(marker)}, process.argv[2] ?? '')`,
     'setTimeout(() => process.exit(0), 1500) // stay in flight so the dedup path is exercised',
   ].join('\n'), 'utf8')
-  config.agents[WOKEN] = { wakeCommand: `"${process.execPath}" ${helper} {message_id}` }
+  config.agents[WOKEN] = { wakeCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)} {message_id}` }
   try {
     const res = await post(SENDER, '/v1/messages', sendArgs({ target: WOKEN, idempotencyKey: 'presence:wake-cmd' }))
     const data = await res.json()
@@ -706,7 +710,7 @@ test('a recently-seen agent is not started on demand even when it holds no pull'
     "import { writeFileSync } from 'node:fs'",
     `writeFileSync(${JSON.stringify(marker)}, 'spawned')`,
   ].join('\n'), 'utf8')
-  config.agents[WOKEN] = { wakeCommand: `"${process.execPath}" ${helper}` }
+  config.agents[WOKEN] = { wakeCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}` }
   try {
     assert.equal(server.heldPulls(), 0, 'the woken agent holds no pull')
     await post(WOKEN, '/v1/pull', { agent: WOKEN, limit: 1 }) // a timer poll, like the bot does
@@ -733,7 +737,7 @@ test('legacy wake_command passes a special root_id as one argv and cannot create
   ].join('\n'), 'utf8')
   const rootId = `root; touch ${extra}`
   config.agents[LEGACY_SPECIAL] = {
-    wakeCommand: `"${process.execPath}" ${helper} {root_id}`,
+    wakeCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)} {root_id}`,
   }
   try {
     const response = await post(SENDER, '/v1/messages', sendArgs({
@@ -809,7 +813,7 @@ test('unsafe unquoted wake_command shell metacharacters reject without spawning 
     `writeFileSync(${JSON.stringify(extra)}, 'spawned')`,
   ].join('\n'), 'utf8')
   config.agents[UNSAFE_WAKE] = {
-    wakeCommand: `"${process.execPath}" ${helper} {message_id}; "${process.execPath}" ${extraHelper}`,
+    wakeCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)} {message_id}; "${process.execPath}" ${extraHelper}`,
   }
   try {
     const response = await post(SENDER, '/v1/messages', sendArgs({

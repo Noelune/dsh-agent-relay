@@ -33,7 +33,8 @@ function removeIfExists(path) {
 }
 
 function syncFile(path) {
-  const fd = openSync(path, 'r')
+  // Windows FlushFileBuffers requires write access even when no bytes change.
+  const fd = openSync(path, process.platform === 'win32' ? 'r+' : 'r')
   try {
     fsyncSync(fd)
   } finally {

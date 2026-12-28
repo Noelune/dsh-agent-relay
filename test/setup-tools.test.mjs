@@ -78,6 +78,8 @@ function makeTransactionFixture() {
     env,
     originalConfig,
     originalEnv,
+    configMode: statSync(config).mode & 0o777,
+    envMode: statSync(env).mode & 0o777,
     nextConfig,
     nextEnv,
     marker: transactionMarkerPath(config),
@@ -100,8 +102,8 @@ function commitTransactionFixture(fixture, hooks = {}) {
 function assertTransactionRestored(fixture) {
   assert.equal(readFileSync(fixture.config, 'utf8'), fixture.originalConfig)
   assert.equal(readFileSync(fixture.env, 'utf8'), fixture.originalEnv)
-  assert.equal(statSync(fixture.config).mode & 0o777, 0o640)
-  assert.equal(statSync(fixture.env).mode & 0o777, 0o600)
+  assert.equal(statSync(fixture.config).mode & 0o777, fixture.configMode)
+  assert.equal(statSync(fixture.env).mode & 0o777, fixture.envMode)
   assert.equal(existsSync(fixture.marker), false)
 }
 
@@ -149,8 +151,8 @@ test('secret transaction commits both files while preserving text format, commen
   try {
     const result = commitTransactionFixture(fixture, {
       beforeRename: ({ temporary }) => {
-        assert.equal(statSync(temporary).mode & 0o777, 0o600)
-        assert.equal(statSync(fixture.marker).mode & 0o777, 0o600)
+        assert.equal(statSync(temporary).mode & 0o777, fixture.envMode)
+        assert.equal(statSync(fixture.marker).mode & 0o777, fixture.envMode)
       },
     })
     assert.deepEqual(result.backupPaths, [fixture.configBackup, fixture.envBackup])
@@ -158,10 +160,10 @@ test('secret transaction commits both files while preserving text format, commen
     assert.equal(readFileSync(fixture.env, 'utf8'), fixture.nextEnv)
     assert.match(readFileSync(fixture.config, 'utf8'), /# keep this comment/)
     assert.match(readFileSync(fixture.env, 'utf8'), /# keep env comment/)
-    assert.equal(statSync(fixture.config).mode & 0o777, 0o640)
-    assert.equal(statSync(fixture.env).mode & 0o777, 0o600)
-    assert.equal(statSync(fixture.configBackup).mode & 0o777, 0o640)
-    assert.equal(statSync(fixture.envBackup).mode & 0o777, 0o600)
+    assert.equal(statSync(fixture.config).mode & 0o777, fixture.configMode)
+    assert.equal(statSync(fixture.env).mode & 0o777, fixture.envMode)
+    assert.equal(statSync(fixture.configBackup).mode & 0o777, fixture.configMode)
+    assert.equal(statSync(fixture.envBackup).mode & 0o777, fixture.envMode)
     assert.equal(readFileSync(fixture.configBackup, 'utf8'), fixture.originalConfig)
     assert.equal(readFileSync(fixture.envBackup, 'utf8'), fixture.originalEnv)
     assert.equal(existsSync(fixture.marker), false)
@@ -177,6 +179,8 @@ test('add-member preserves CRLF comments and file modes through the transaction'
     writeFileSync(fixture.env, `# preserve env comment\r\n${readFileSync(fixture.env, 'utf8').replace(/\n/g, '\r\n')}`, 'utf8')
     chmodSync(fixture.config, 0o640)
     chmodSync(fixture.env, 0o600)
+    fixture.configMode = statSync(fixture.config).mode & 0o777
+    fixture.envMode = statSync(fixture.env).mode & 0o777
     const result = run('add-member.mjs', ['gamma', '--config', fixture.config, '--env', fixture.env])
     assert.equal(result.status, 0, result.stderr || result.stdout)
     const configText = readFileSync(fixture.config, 'utf8')
@@ -185,8 +189,8 @@ test('add-member preserves CRLF comments and file modes through the transaction'
     assert.match(envText, /^# preserve env comment\r\n/)
     assert.equal(configText.includes('\r\n'), true)
     assert.equal(envText.includes('\r\n'), true)
-    assert.equal(statSync(fixture.config).mode & 0o777, 0o640)
-    assert.equal(statSync(fixture.env).mode & 0o777, 0o600)
+    assert.equal(statSync(fixture.config).mode & 0o777, fixture.configMode)
+    assert.equal(statSync(fixture.env).mode & 0o777, fixture.envMode)
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true })
   }

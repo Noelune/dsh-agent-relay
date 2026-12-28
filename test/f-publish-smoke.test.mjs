@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url))
@@ -169,8 +169,11 @@ test('publish smoke: broker and root test commands enumerate the same top-level 
 })
 
 test('publish smoke: npm pack contains the explicit runtime surface only', () => {
-  const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-  const result = spawnSync(npmCommand, ['pack', '--dry-run', '--json'], {
+  const npmCli = process.env.npm_execpath || (process.platform === 'win32'
+    ? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : null)
+  const npm = npmCli ? [process.execPath, npmCli] : ['npm']
+  const result = spawnSync(npm[0], [...npm.slice(1), 'pack', '--dry-run', '--json'], {
     cwd: ROOT,
     encoding: 'utf8',
   })

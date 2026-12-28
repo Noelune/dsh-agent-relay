@@ -18,7 +18,7 @@
  */
 import { readFileSync, writeFileSync, copyFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve, dirname } from 'node:path'
+import { join, resolve, dirname, sep } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -43,7 +43,7 @@ function parseArgs(argv) {
 
 /** The structured worker argv: claims what is queued, answers, exits when the queue is dry. */
 export function wakeArgvFor(agent, { backend = agent, cwd = homedir(), repo = REPO, node = NODE } = {}) {
-  const backendCmd = [node, join(repo, 'adapters', 'backends', `${backend}-backend.mjs`)]
+  const backendCmd = [node, join(repo, 'adapters', 'backends', `${backend}-backend.mjs`).split(sep).join('/')]
     .map(quoteLegacyArg)
     .join(' ')
   return [
@@ -60,10 +60,8 @@ export function wakeArgvFor(agent, { backend = agent, cwd = homedir(), repo = RE
 }
 
 /** Legacy string form retained for old broker configs and compatibility tests. */
-export function wakeCommandFor(agent, { backend = agent, cwd = homedir(), repo = REPO, node = NODE } = {}) {
-  const backendCmd = `${node} ${join(repo, 'adapters', 'backends', `${backend}-backend.mjs`)}`
-  return `${node} ${join(repo, 'adapters', 'relay-agent.mjs')} --once --max-tasks 4 `
-    + `--backend-cmd "${backendCmd}" --cwd ${cwd}`
+export function wakeCommandFor(agent, options) {
+  return wakeArgvFor(agent, options).map(quoteLegacyArg).join(' ')
 }
 
 /** Insert (or report) wake argv/legacy lines under each requested agent block. */
