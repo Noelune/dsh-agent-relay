@@ -87,7 +87,7 @@ test('legacy config fixture keeps the old path and snake_case keys readable', ()
   try {
     const legacyPath = join(home, '.dsh-relay.json')
     copyFileSync(new URL('./fixtures/relay-config-legacy.json', import.meta.url), legacyPath)
-    const loaded = loadRelayConfig({ homeDir: home, env: {}, platform: 'linux' })
+    const loaded = loadRelayConfig({ homeDir: home, env: {} })
     assert.equal(loaded.paths.usedLegacy, true)
     assert.equal(loaded.file.agent, 'x1')
     assert.equal(loaded.file.secret_ref, 'x1')
@@ -96,7 +96,7 @@ test('legacy config fixture keeps the old path and snake_case keys readable', ()
     assert.equal(loaded.warnings.length, 1)
     assert.match(loaded.warnings[0], /旧配置路径/)
     assert.deepEqual(
-      relaySettings({ homeDir: home, env: {}, platform: 'linux' }),
+      relaySettings({ homeDir: home, env: {} }),
       {
         agent: 'x1',
         endpoint: 'http://127.0.0.1:19121',

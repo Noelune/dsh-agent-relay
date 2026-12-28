@@ -7,24 +7,82 @@ on:
 
 jobs:
   test:
-    name: Unit tests
+    name: Unit tests (${{ matrix.os }}${{ matrix.node == '24.x' && ', Node 24' || '' }})
     strategy:
       fail-fast: false
       matrix:
         # windows is a first-class deployment target (the dsh host, the broker
         # service and the sqlite paths all run there daily).
         os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22.13.x', '24.x']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+      - name: Select Python interpreter for parity tests
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "PYTHON=python" >> "$GITHUB_ENV"
+          else
+            echo "PYTHON=python3" >> "$GITHUB_ENV"
+          fi
+      - run: npm ci --ignore-scripts
       - name: Run tests (node --test)
         run: node --test
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - name: Bootstrap smoke
+        run: |
+          config="$RUNNER_TEMP/relay-smoke.yaml"
+          pid="$RUNNER_TEMP/relay-smoke.pid"
+          stop_broker() {
+            if [[ -f "$pid" ]]; then
+              kill "$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1])).pid' "$pid")"
+            fi
+          }
+          trap stop_broker EXIT
+          node setup/setup.js bootstrap --config "$config" --pid "$pid"
+          node setup/setup.js selfcheck --config "$config"
+      - name: Docker health/send/pull/ack smoke
+        run: |
+          docker build --no-cache -t dsh-agent-relay-broker:ci -f broker/Dockerfile .
+          export RELAY_SECRET="$(openssl rand -hex 32)"
+          container="$(docker run -d -e RELAY_SECRET -e RELAY_HOST=0.0.0.0 -p 127.0.0.1:19122:19121 dsh-agent-relay-broker:ci)"
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { RelayClientV2 } from './lib/client-v2.js'
+          const endpoint = 'http://127.0.0.1:19122'
+          let health
+          for (let i = 0; i < 50; i++) {
+            try { health = await (await fetch(endpoint + '/healthz', { signal: AbortSignal.timeout(1000) })).json(); break } catch {}
+            await new Promise(done => setTimeout(done, 200))
+          }
+          if (!health?.ok || health.protocol_version !== 3 || health.storage !== 'sqlite') {
+            throw new Error('broker did not become healthy with protocol v3 and sqlite')
+          }
+          const opts = { endpoint, secret: process.env.RELAY_SECRET }
+          const alpha = new RelayClientV2({ ...opts, agent: 'alpha' })
+          const beta = new RelayClientV2({ ...opts, agent: 'beta' })
+          const sent = await alpha.sendRequestDetailed({ target: 'beta', body: 'ci smoke' })
+          const [message] = await beta.pull({ limit: 1 })
+          assert.equal(message.message_id, sent.message_id)
+          assert.equal(message.body, 'ci smoke')
+          await beta.ack(message.message_id, 'completed', undefined, message.lease_token)
+          assert.equal((await alpha.status([message.message_id]))[0].status, 'completed')
+          JS
 
   secrets:
     name: Secrets scan (gitleaks)

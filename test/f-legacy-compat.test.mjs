@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, lstatSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createBrokerServer } from '../broker/src/server.js'
 import { loadConfig, normalizeConfig } from '../broker/src/config.js'
 import { createV2Store } from '../broker/src/store-v2.js'
@@ -17,10 +17,38 @@ const legacyConfigFixture = readFileSync(new URL('./fixtures/f-legacy-config.yam
 const legacyDatabaseFixture = readFileSync(new URL('./fixtures/f-legacy-relay-v2.sql', import.meta.url), 'utf8')
 const legacyClientFixture = JSON.parse(readFileSync(new URL('./fixtures/f-legacy-v2-client.json', import.meta.url), 'utf8'))
 
-function writeNodeStub(binDir, logPath) {
+function writeNodeStub(binDir) {
   const nodePath = join(binDir, 'node')
   writeFileSync(nodePath, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$ENTRY_LOG"\nexit 0\n')
   chmodSync(nodePath, 0o755)
+}
+
+function runEntrypoint(root, args = []) {
+  const windows = process.platform === 'win32'
+  const shellBin = windows ? join(process.env.ProgramFiles, 'Git', 'usr', 'bin') : '/bin'
+  const shellPath = windows ? join(shellBin, 'sh.exe') : '/bin/sh'
+  const shellRoot = windows
+    ? execFileSync(join(shellBin, 'cygpath.exe'), ['-au', root], { encoding: 'utf8' }).trim()
+    : root
+  const entry = join(root, 'entrypoint.sh')
+  const config = shellRoot + '/config.yaml'
+  writeFileSync(entry, readFileSync('broker/docker-entrypoint.sh', 'utf8').replaceAll('/app', "'" + shellRoot.replaceAll("'", "'\\''") + "'"))
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeNodeStub(bin)
+  const nodeLog = join(root, 'node.log')
+  const result = spawnSync(shellPath, [
+    '-c', 'export PATH="$1/bin:/usr/bin:/bin"; shift; exec /bin/sh "$@"',
+    'entrypoint-test', shellRoot, shellRoot + '/entrypoint.sh', ...args.map(arg => arg === '--legacy-config' ? config : arg),
+  ], {
+    encoding: 'utf8',
+    env: {
+      ...(windows ? { SystemRoot: process.env.SystemRoot, MSYS: 'winsymlinks:nativestrict' } : {}),
+      ENTRY_LOG: shellRoot + '/node.log', RELAY_HOST: '127.0.0.1', RELAY_SECRET: 'legacy-fixture-secret',
+    },
+  })
+  assert.equal(result.status, 0, result.error?.message || result.stderr)
+  return { nodeLog, config }
 }
 
 test('legacy config, container mounts, SQLite rows, and /v1 clients remain compatible', async () => {
@@ -39,26 +67,11 @@ test('legacy config, container mounts, SQLite rows, and /v1 clients remain compa
     legacyDb.exec(legacyDatabaseFixture)
     legacyDb.close()
 
-    const entrypointPath = join(root, 'entrypoint.sh')
-    writeFileSync(entrypointPath, readFileSync('broker/docker-entrypoint.sh', 'utf8').replaceAll('/app', root))
-    chmodSync(entrypointPath, 0o755)
-    const binDir = join(root, 'bin')
-    mkdirSync(binDir)
-    const nodeLog = join(root, 'node.log')
-    writeNodeStub(binDir, nodeLog)
-    const entrypoint = spawnSync('/bin/sh', [entrypointPath], {
-      encoding: 'utf8',
-      env: {
-        PATH: `${binDir}:/usr/bin:/bin`,
-        RELAY_SECRET: 'legacy-fixture-secret',
-        RELAY_HOST: '127.0.0.1',
-        ENTRY_LOG: nodeLog,
-      },
-    })
-    assert.equal(entrypoint.status, 0, entrypoint.stderr)
-    assert.equal(readlinkSync(join(brokerDir, 'data')), join(root, 'data'))
+    const { nodeLog, config: shellConfig } = runEntrypoint(root)
+    assert.ok(lstatSync(join(brokerDir, 'data')).isSymbolicLink())
+    assert.equal(realpathSync(join(brokerDir, 'data')), realpathSync(legacyData))
     const nodeCalls = readFileSync(nodeLog, 'utf8').trim().split('\n')
-    assert.match(nodeCalls.at(-1), new RegExp(`--config ${join(root, 'config.yaml').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+    assert.ok(nodeCalls.at(-1).endsWith('--config ' + shellConfig))
 
     const configPath = join(root, 'config.yaml')
     const configText = readFileSync(configPath, 'utf8')
@@ -124,26 +137,9 @@ test('legacy compose command keeps the old /app/data mount visible to the new br
     legacyDb.exec(legacyDatabaseFixture)
     legacyDb.close()
 
-    const entrypointPath = join(root, 'entrypoint.sh')
-    writeFileSync(entrypointPath, readFileSync('broker/docker-entrypoint.sh', 'utf8').replaceAll('/app', root))
-    chmodSync(entrypointPath, 0o755)
-    const binDir = join(root, 'bin')
-    mkdirSync(binDir)
-    const nodeLog = join(root, 'node.log')
-    writeNodeStub(binDir, nodeLog)
-    const entrypoint = spawnSync('/bin/sh', [
-      entrypointPath, 'node', 'src/index.js', '--config', configPath,
-    ], {
-      encoding: 'utf8',
-      env: {
-        PATH: `${binDir}:/usr/bin:/bin`,
-        RELAY_SECRET: 'legacy-fixture-secret',
-        RELAY_HOST: '127.0.0.1',
-        ENTRY_LOG: nodeLog,
-      },
-    })
-    assert.equal(entrypoint.status, 0, entrypoint.stderr)
-    assert.equal(readlinkSync(join(brokerDir, 'data')), legacyData)
+    runEntrypoint(root, ['node', 'src/index.js', '--config', '--legacy-config'])
+    assert.ok(lstatSync(join(brokerDir, 'data')).isSymbolicLink())
+    assert.equal(realpathSync(join(brokerDir, 'data')), realpathSync(legacyData))
 
     store = createV2Store({
       dataDir: join(brokerDir, 'data'),
@@ -172,23 +168,7 @@ test('legacy v2 client fixture pulls and tokenless-acks migrated data', async ()
     legacyDb.exec(legacyDatabaseFixture)
     legacyDb.close()
 
-    const entrypointPath = join(root, 'entrypoint.sh')
-    writeFileSync(entrypointPath, readFileSync('broker/docker-entrypoint.sh', 'utf8').replaceAll('/app', root))
-    chmodSync(entrypointPath, 0o755)
-    const binDir = join(root, 'bin')
-    mkdirSync(binDir)
-    const nodeLog = join(root, 'node.log')
-    writeNodeStub(binDir, nodeLog)
-    const entrypoint = spawnSync('/bin/sh', [entrypointPath], {
-      encoding: 'utf8',
-      env: {
-        PATH: `${binDir}:/usr/bin:/bin`,
-        RELAY_SECRET: 'legacy-fixture-secret',
-        RELAY_HOST: '127.0.0.1',
-        ENTRY_LOG: nodeLog,
-      },
-    })
-    assert.equal(entrypoint.status, 0, entrypoint.stderr)
+    runEntrypoint(root)
 
     const config = normalizeConfig(loadConfig(join(root, 'config.yaml')))
     store = createV2Store({

@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve, dirname } from 'node:path'
+import { join, resolve, dirname, sep } from 'node:path'
 import { startBroker } from './helpers/broker.mjs'
 import { fileURLToPath } from 'node:url'
 import { RelayClientV2 } from '../lib/client-v2.js'
@@ -117,7 +117,7 @@ test('an offline member is woken by the real generated command and its answer co
     const stub = stubBackend(dir, 'codex')
     // Same shape as the generated command, with the stub in place of the CLI.
     const command = wakeCommandFor('codex', { cwd: dir })
-      .replace(join(REPO_ROOT, 'adapters', 'backends', 'codex-backend.mjs'), stub)
+      .replace(join(REPO_ROOT, 'adapters', 'backends', 'codex-backend.mjs').split(sep).join('/'), stub.split(sep).join('/'))
     broker = await bootBroker(dir, {
       alpha: { secret: SECRET, allowedReadTargets: ['codex'] },
       codex: { secret: SECRET, wakeCommand: command },

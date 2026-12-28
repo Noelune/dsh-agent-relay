@@ -374,10 +374,10 @@ test('plugin defaults use the shared endpoint and broker config path', async () 
     mkdirSync(join(dir, '.dsh', 'relay-broker'), { recursive: true })
     writeFileSync(join(dir, '.dsh', 'relay-broker', 'config.yaml'), 'x5', 'utf8')
     const legacy = resolveConfig({}, { env: {}, file: {} })
-    assert.match(legacy.brokerConfigPath, /relay-broker[\/]config\.yaml$/)
-    assert.match(legacy.brokerPidPath, /relay-broker[\/]broker\.pid$/)
+    assert.match(legacy.brokerConfigPath, /relay-broker[\\/]config\.yaml$/)
+    assert.match(legacy.brokerPidPath, /relay-broker[\\/]broker\.pid$/)
     const customPort = resolveConfig({ endpoint: 'http://127.0.0.1:19122' }, { env: {}, file: {} })
-    assert.match(customPort.brokerConfigPath, /relay-broker[\/]config-19122\.yaml$/)
+    assert.match(customPort.brokerConfigPath, /relay-broker[\\/]config-19122\.yaml$/)
 
     mkdirSync(join(dir, '.dsh'), { recursive: true })
     const legacyConfig = {

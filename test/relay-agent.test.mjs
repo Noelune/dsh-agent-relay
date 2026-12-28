@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, cpSync, writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from 'node:fs'
+import { realpathSync, mkdtempSync, rmSync, cpSync, writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -192,7 +192,7 @@ test('relay-agent passes structured backend argv and cwd without re-splitting', 
     assert.equal(result.status, 0, `structured argv worker failed\n${worker.logs}`)
     assert.equal(status?.status, 'completed', `structured argv task was not completed\n${JSON.stringify(status)}`)
     assert.deepEqual(payload.argv, expectedArgs)
-    assert.equal(payload.cwd, workspace)
+    assert.equal(realpathSync(payload.cwd), realpathSync(workspace))
     assert.equal(payload.workspace, workspace)
     assert.equal(existsSync(shellMarker), false, 'structured argv must never invoke a shell')
   } finally {

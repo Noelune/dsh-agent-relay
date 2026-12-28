@@ -45,6 +45,14 @@ if [ "$CONFIG_PATH" = /app/config.yaml ] &&
   ln -s /app/data /app/broker/data
 fi
 
+# BSD sed requires an explicit empty suffix; GNU and BusyBox sed do not.
+sed_in_place() {
+  case "$(uname -s)" in
+    Darwin) sed -i '' "$@" ;;
+    *) sed -i "$@" ;;
+  esac
+}
+
 if [ -n "${RELAY_HOST:-}" ]; then
   case "$RELAY_HOST" in
     *[!A-Za-z0-9:._-]*)
@@ -53,7 +61,7 @@ if [ -n "${RELAY_HOST:-}" ]; then
       ;;
   esac
   escaped_host=$(printf '%s' "$RELAY_HOST" | sed 's/[&/\\]/\\&/g')
-  sed -i "s/^  host: .*/  host: $escaped_host/" "$CONFIG_PATH"
+  sed_in_place "s/^  host: .*/  host: $escaped_host/" "$CONFIG_PATH"
 fi
 
 if grep -q CHANGE_ME_RUN_SETUP_INIT "$CONFIG_PATH"; then
@@ -73,7 +81,7 @@ if grep -q CHANGE_ME_RUN_SETUP_INIT "$CONFIG_PATH"; then
   esac
   # Escape sed metacharacters after validating the value is a single-line YAML scalar.
   escaped=$(printf '%s' "$RELAY_SECRET" | sed 's/[&/\]/\\&/g')
-  sed -i "s/CHANGE_ME_RUN_SETUP_INIT/$escaped/" "$CONFIG_PATH"
+  sed_in_place "s/CHANGE_ME_RUN_SETUP_INIT/$escaped/" "$CONFIG_PATH"
 fi
 
 if [ "$HAS_CONFIG_ARG" -eq 0 ]; then
